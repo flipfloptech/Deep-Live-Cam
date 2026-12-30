@@ -284,19 +284,121 @@ def get_many_faces(frame: Frame) -> Any:
     except IndexError:
         return None
 
-def detect_one_face_fast(frame: Frame) -> Any:
+LIVE_DET_ACQUIRE_THRESH = 0.5
+LIVE_DET_TRACK_THRESH = 0.22
+
+
+def _select_tracked_face_index(
+    bboxes: Any,
+    reference_face: Any,
+    acquire_thresh: float = LIVE_DET_ACQUIRE_THRESH,
+    track_thresh: float = LIVE_DET_TRACK_THRESH,
+) -> int | None:
+    """Pick the best detection index using hysteresis + spatial consistency.
+
+    Without ``reference_face``, requires ``acquire_thresh`` and picks the
+    leftmost face (matching legacy behavior). With ``reference_face``, prefers
+    a spatially consistent detection — accepting down to ``track_thresh`` so
+    head turns and brief motion blur don't drop lock and flash the real face,
+    while preventing low-confidence background false positives from triggering
+    a swap.
+    """
+    import numpy as np
+
+    if bboxes.shape[0] == 0:
+        return None
+
+    scores = bboxes[:, 4] if bboxes.shape[1] >= 5 else np.ones(bboxes.shape[0], dtype=np.float32)
+
+    if reference_face is None or getattr(reference_face, "bbox", None) is None:
+        strong = np.flatnonzero(scores >= acquire_thresh)
+        if strong.size == 0:
+            return None
+        return int(strong[int(bboxes[strong, 0].argmin())])
+
+    ref_bbox = np.asarray(reference_face.bbox, dtype=np.float32)
+    if ref_bbox.shape[0] < 4 or not np.isfinite(ref_bbox[:4]).all():
+        strong = np.flatnonzero(scores >= acquire_thresh)
+        if strong.size == 0:
+            return None
+        return int(strong[int(bboxes[strong, 0].argmin())])
+
+    rc_x = 0.5 * (ref_bbox[0] + ref_bbox[2])
+    rc_y = 0.5 * (ref_bbox[1] + ref_bbox[3])
+    r_size = float(max(ref_bbox[2] - ref_bbox[0], ref_bbox[3] - ref_bbox[1], 1.0))
+
+    cx = 0.5 * (bboxes[:, 0] + bboxes[:, 2])
+    cy = 0.5 * (bboxes[:, 1] + bboxes[:, 3])
+    c_size = np.maximum(np.maximum(bboxes[:, 2] - bboxes[:, 0], bboxes[:, 3] - bboxes[:, 1]), 1.0)
+    dist = np.hypot(cx - rc_x, cy - rc_y) / r_size
+    scale = c_size / r_size
+    is_near = (dist <= 1.25) & (scale >= 0.45) & (scale <= 2.2)
+
+    # 1. High-confidence detection near the tracked face.
+    strong_near = np.flatnonzero((scores >= acquire_thresh) & is_near)
+    if strong_near.size > 0:
+        rank = scores[strong_near] - 0.35 * dist[strong_near]
+        return int(strong_near[int(rank.argmax())])
+
+    # 2. Hysteresis rescue: lower-confidence detection near the tracked face
+    #    (steep head turn, side profile, or brief motion blur).
+    tracked_near = np.flatnonzero((scores >= track_thresh) & is_near)
+    if tracked_near.size > 0:
+        rank = scores[tracked_near] - 0.25 * dist[tracked_near]
+        return int(tracked_near[int(rank.argmax())])
+
+    # 3. No nearby match: fall back to any high-confidence face in frame.
+    strong = np.flatnonzero(scores >= acquire_thresh)
+    if strong.size > 0:
+        return int(strong[int(bboxes[strong, 0].argmin())])
+
+    return None
+
+
+def detect_one_face_fast(
+    frame: Frame,
+    reference_face: Any = None,
+    acquire_thresh: float = LIVE_DET_ACQUIRE_THRESH,
+    track_thresh: float = LIVE_DET_TRACK_THRESH,
+) -> Any:
     """Detection-only — skips landmark and recognition models.
 
     Returns a Face with bbox, kps, det_score (enough for face swap).
-    ~10ms vs ~16ms for full get_one_face() at 1080p.
+    When ``reference_face`` is provided, performs a single pass with hysteresis
+    (acquiring at ``acquire_thresh`` and holding down to ``track_thresh`` near
+    the tracked face) to avoid face flicker during head turns and motion blur.
     """
     from insightface.app.common import Face
+
     fa = get_face_analyser()
-    bboxes, kpss = fa.det_model.detect(frame, max_num=0, metric='default')
+    det_model = fa.det_model
+    has_ref = (
+        reference_face is not None
+        and getattr(reference_face, "bbox", None) is not None
+    )
+    if has_ref and track_thresh < acquire_thresh:
+        orig_thresh = getattr(det_model, "det_thresh", acquire_thresh)
+        with _DET_FALLBACK_LOCK:
+            try:
+                det_model.det_thresh = min(orig_thresh, track_thresh)
+                bboxes, kpss = det_model.detect(frame, max_num=0, metric='default')
+            finally:
+                det_model.det_thresh = orig_thresh
+    else:
+        bboxes, kpss = det_model.detect(frame, max_num=0, metric='default')
+
     if bboxes.shape[0] == 0:
         return None
-    idx = int(bboxes[:, 0].argmin())
-    return Face(bbox=bboxes[idx, :4], kps=kpss[idx], det_score=bboxes[idx, 4])
+    idx = _select_tracked_face_index(
+        bboxes, reference_face if has_ref else None, acquire_thresh, track_thresh
+    )
+    if idx is None:
+        return None
+    return Face(
+        bbox=bboxes[idx, :4],
+        kps=kpss[idx] if kpss is not None else None,
+        det_score=bboxes[idx, 4],
+    )
 
 
 def detect_many_faces_fast(frame: Frame) -> Any:

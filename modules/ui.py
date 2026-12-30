@@ -1366,6 +1366,34 @@ def _capture_live_frames(
                 pass
 
 
+_FAST_GPU_PROVIDERS = frozenset((
+    "CUDAExecutionProvider",
+    "ROCMExecutionProvider",
+    "MIGraphXExecutionProvider",
+    "CoreMLExecutionProvider",
+))
+
+
+def _live_det_interval(camera_fps: float) -> int:
+    """Detect every frame on fast GPU providers to avoid 2D-flow vs 3D-yaw
+    mismatch; skip intermediate frames on CPU / slower providers."""
+    if any(
+        (p[0] if isinstance(p, tuple) else p) in _FAST_GPU_PROVIDERS
+        for p in getattr(modules.globals, "execution_providers", ())
+    ):
+        return 1
+    return max(1, round(camera_fps * 0.08))
+
+
+def _detect_one_face_live(frame: np.ndarray, reference_face=None):
+    if reference_face is None:
+        return detect_one_face_fast(frame)
+    try:
+        return detect_one_face_fast(frame, reference_face)
+    except TypeError:
+        return detect_one_face_fast(frame)
+
+
 def _process_live_frames(
     capture_queue: queue.Queue,
     processed_queue: Optional[queue.Queue],
@@ -1387,7 +1415,7 @@ def _process_live_frames(
     det_count = 0
     cached_target_face = None
     cached_many_faces = None
-    det_interval = max(1, round(camera_fps * 0.08))
+    det_interval = _live_det_interval(camera_fps)
     tracker = LiveFaceTracker()
     mirrored = modules.globals.live_mirror
 
@@ -1453,7 +1481,11 @@ def _process_live_frames(
                     cached_many_faces = detect_many_faces_fast(temp_frame)
             else:
                 cached_many_faces = None
-                cached_target_face = tracker.update(temp_frame, detect_one_face_fast, refresh)
+                cached_target_face = tracker.update(
+                    temp_frame,
+                    lambda f: _detect_one_face_live(f, tracker.prediction),
+                    refresh,
+                )
 
             cached_faces = None
             if cached_many_faces:

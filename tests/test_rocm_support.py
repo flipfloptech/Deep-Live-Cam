@@ -68,9 +68,12 @@ def _load_core_with_providers(providers: list[str], *, torch_available: bool = F
         sys.modules.pop("modules.platform_info", None)
         sys.modules.pop("modules.core", None)
         core = importlib.import_module("modules.core")
+        saved_globals = dict(vars(core.modules.globals))
         try:
             yield core, empty_cache_calls
         finally:
+            core.modules.globals.__dict__.clear()
+            core.modules.globals.__dict__.update(saved_globals)
             sys.modules.pop("modules.core", None)
             sys.modules.pop("modules.platform_info", None)
 
