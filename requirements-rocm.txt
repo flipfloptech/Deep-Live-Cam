@@ -1,0 +1,10 @@
+# AMD ROCm on Linux.
+# Uninstall onnxruntime and onnxruntime-gpu before installing this file so the
+# CUDA wheel does not shadow onnxruntime-rocm:
+#   python -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-rocm
+#   python -m pip install -r requirements-rocm.txt
+#
+# System ROCm runtime libraries are required (HIP, hipBLAS, MIOpen, hipFFT,
+# rocm-smi, roctracer). For ONNX Runtime >= 1.23 (MIGraphX EP), use AMD's
+# MIGraphX wheel or your distro's ROCm ONNX Runtime package instead.
+onnxruntime-rocm==1.22.2.post3

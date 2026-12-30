@@ -138,6 +138,96 @@ def _is_dml() -> bool:
     return any("DmlExecutionProvider" in p for p in modules.globals.execution_providers)
 
 
+_DET_FALLBACK_LOCK = threading.Lock()
+
+
+def _detect_with_fallback(fa: Any, frame: Frame):
+    """Detect faces, retrying with border padding and lower thresholds on misses.
+
+    RetinaFace (det_10g) often returns 0 faces on tightly cropped portraits /
+    headshots (where the face fills the image with no margin) or on angled,
+    bearded, stylized, or lower-contrast source photos at the default 0.5
+    threshold. Retrying with edge padding and a 640x640 input rescues those
+    source images without adding overhead when the initial pass succeeds.
+    """
+    det_model = fa.det_model
+    bboxes, kpss = det_model.detect(frame, max_num=0, metric="default")
+    if bboxes.shape[0] > 0:
+        return bboxes, kpss
+
+    if not hasattr(frame, "shape") or len(frame.shape) < 2:
+        return bboxes, kpss
+
+    import cv2
+    import numpy as np
+
+    h, w = frame.shape[:2]
+    if h <= 0 or w <= 0:
+        return bboxes, kpss
+
+    # Retry sequence:
+    # 1. Padded 35% at the normal threshold (rescues tight headshots with high confidence)
+    # 2. Unpadded at 640x640 with 0.25 threshold (rescues small det_size / angled / bearded faces)
+    # 3. Padded 35% at 640x640 with 0.25 threshold
+    # 4. Padded 60% at 640x640 with 0.15 threshold (extreme close-ups)
+    orig_thresh = getattr(det_model, "det_thresh", 0.5)
+    attempts = (
+        (0.35, orig_thresh),
+        (0.0, min(orig_thresh, 0.25)),
+        (0.35, min(orig_thresh, 0.25)),
+        (0.60, min(orig_thresh, 0.15)),
+    )
+
+    with _DET_FALLBACK_LOCK:
+        try:
+            for pad_frac, thresh in attempts:
+                det_model.det_thresh = thresh
+                if pad_frac > 0.0:
+                    pad_y = max(16, int(round(h * pad_frac)))
+                    pad_x = max(16, int(round(w * pad_frac)))
+                    probe = cv2.copyMakeBorder(
+                        frame, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_REPLICATE
+                    )
+                else:
+                    pad_x = pad_y = 0
+                    probe = frame
+
+                bb, kp = det_model.detect(
+                    probe, input_size=(640, 640), max_num=0, metric="default"
+                )
+                if bb.shape[0] == 0:
+                    continue
+
+                if pad_x or pad_y:
+                    bb = bb.copy()
+                    bb[:, 0] = np.clip(bb[:, 0] - pad_x, 0, w)
+                    bb[:, 1] = np.clip(bb[:, 1] - pad_y, 0, h)
+                    bb[:, 2] = np.clip(bb[:, 2] - pad_x, 0, w)
+                    bb[:, 3] = np.clip(bb[:, 3] - pad_y, 0, h)
+                    if kp is not None:
+                        kp = kp.copy()
+                        kp[:, :, 0] -= pad_x
+                        kp[:, :, 1] -= pad_y
+                    valid = (bb[:, 2] - bb[:, 0] > 4) & (bb[:, 3] - bb[:, 1] > 4)
+                    bb = bb[valid]
+                    if kp is not None:
+                        kp = kp[valid]
+                    if bb.shape[0] == 0:
+                        continue
+
+                # Prefer highest-confidence detections on fallback passes so a
+                # low-score artifact cannot outrank a real face.
+                order = np.argsort(bb[:, 4])[::-1]
+                bb = bb[order]
+                if kp is not None:
+                    kp = kp[order]
+                return bb, kp
+        finally:
+            det_model.det_thresh = orig_thresh
+
+    return bboxes, kpss
+
+
 def _analyse_faces(frame: Frame) -> list:
     """Run face detection, then recognition (and optionally landmark).
 
@@ -147,7 +237,7 @@ def _analyse_faces(frame: Frame) -> list:
     """
     fa = get_face_analyser()
 
-    bboxes, kpss = fa.det_model.detect(frame, max_num=0, metric="default")
+    bboxes, kpss = _detect_with_fallback(fa, frame)
     if bboxes.shape[0] == 0:
         return []
 

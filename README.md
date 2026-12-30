@@ -251,6 +251,26 @@ Launch with `run-cuda.bat` on Windows or run the following command.
 python run.py --execution-provider cuda
 ```
 
+**ROCm Execution Provider (AMD on Linux)**
+
+After installing the base requirements, remove `onnxruntime-gpu` (which `requirements.txt` installs on Linux and which otherwise shadows `onnxruntime-rocm`) and install the ROCm package:
+
+```bash
+python -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-rocm
+python -m pip install -r requirements-rocm.txt
+python -c "import onnxruntime as ort; print(ort.__version__, ort.get_available_providers())"
+```
+
+The check should show `ROCMExecutionProvider` (or `MIGraphXExecutionProvider` on ONNX Runtime 1.23+ / distro ROCm builds).
+
+System ROCm runtime libraries must be installed (HIP, hipBLAS, MIOpen, hipFFT, rocm-smi, and roctracer — e.g. `miopen-hip` and `hipfft` in addition to `hip-runtime-amd` / `hipblas` on Arch Linux). On startup, `run.py` defaults `MIOPEN_FIND_MODE=FAST` (avoiding MIOpen solver-timing failures and long first-run tuning pauses) and automatically sets `HSA_OVERRIDE_GFX_VERSION=11.0.0` on RDNA 3.5 APUs (`gfx115x`, e.g. Strix Halo) when using `ROCMExecutionProvider`; both can be overridden via environment variables if needed. On ONNX Runtime 1.23+ / distro ROCm builds, `--execution-provider rocm` automatically aliases to `MIGraphXExecutionProvider`.
+
+Launch with:
+
+```bash
+python run.py --execution-provider rocm
+```
+
 **CoreML Execution Provider (Apple Silicon)**
 
 Apple Silicon (M1 through M5) specific installation:

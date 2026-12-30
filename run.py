@@ -61,31 +61,123 @@ if sys.platform == "win32":
             flush=True,
         )
 
-# On Linux, pre-load NVIDIA shared libraries (cuDNN, cuBLAS, nvrtc...) shipped
-# inside the active environment via pip wheels. LD_LIBRARY_PATH
-# cannot be set after Python starts, so we use ctypes.CDLL with RTLD_GLOBAL
-# instead. This makes symbols available to onnxruntime when it dlopens its
-# CUDA provider.
+# On Linux, pre-load NVIDIA / AMD ROCm shared libraries shipped inside the
+# active environment (pip wheels) or custom ROCm installations.
+# LD_LIBRARY_PATH cannot be set after Python starts, so we use ctypes.CDLL
+# with RTLD_GLOBAL instead. This makes symbols available to onnxruntime when
+# it dlopens its CUDA, ROCm, or MIGraphX provider.
 if sys.platform.startswith("linux"):
     import ctypes
     import glob
     import sysconfig
-    _nvidia_dir = os.path.join(sysconfig.get_path("purelib"), "nvidia")
-    if os.path.isdir(_nvidia_dir):
-        for _pkg in os.listdir(_nvidia_dir):
-            _lib_dir = os.path.join(_nvidia_dir, _pkg, "lib")
-            if not os.path.isdir(_lib_dir):
-                continue
-            # Also expose the directory to child processes, without
-            # duplicating an entry that is already present.
-            _ldp = os.environ.get("LD_LIBRARY_PATH", "")
-            if _lib_dir not in _ldp.split(os.pathsep):
-                os.environ["LD_LIBRARY_PATH"] = (
-                    _lib_dir + (os.pathsep + _ldp if _ldp else "")
-                )
-            for _so in sorted(glob.glob(os.path.join(_lib_dir, "lib*.so*"))):
+
+    def _prepend_ld_library_path(lib_dir: str) -> None:
+        ldp = os.environ.get("LD_LIBRARY_PATH", "")
+        if lib_dir not in ldp.split(os.pathsep):
+            os.environ["LD_LIBRARY_PATH"] = (
+                lib_dir + (os.pathsep + ldp if ldp else "")
+            )
+
+    _purelib = sysconfig.get_path("purelib") or ""
+    _platlib = sysconfig.get_path("platlib") or ""
+    _site_dirs = list(dict.fromkeys(d for d in (_platlib, _purelib) if d and os.path.isdir(d)))
+
+    for _site in _site_dirs:
+        _nvidia_dir = os.path.join(_site, "nvidia")
+        if os.path.isdir(_nvidia_dir):
+            for _pkg in os.listdir(_nvidia_dir):
+                _lib_dir = os.path.join(_nvidia_dir, _pkg, "lib")
+                if not os.path.isdir(_lib_dir):
+                    continue
+                _prepend_ld_library_path(_lib_dir)
+                for _so in sorted(glob.glob(os.path.join(_lib_dir, "lib*.so*"))):
+                    try:
+                        ctypes.CDLL(_so, mode=ctypes.RTLD_GLOBAL)
+                    except OSError:
+                        pass
+
+    # Only probe/preload ROCm libraries when a ROCm/MIGraphX ORT provider is
+    # installed or a custom ROCM_PATH / pip-bundled ROCm SDK is present.
+    _has_rocm_ep_so = any(
+        os.path.isfile(os.path.join(_site, "onnxruntime", "capi", "libonnxruntime_providers_rocm.so"))
+        for _site in _site_dirs
+    )
+    _has_migraphx_ep_so = any(
+        os.path.isfile(os.path.join(_site, "onnxruntime", "capi", "libonnxruntime_providers_migraphx.so"))
+        for _site in _site_dirs
+    )
+    _has_rocm_ort_so = _has_rocm_ep_so or _has_migraphx_ep_so
+
+    if _has_rocm_ort_so:
+        # Must be set BEFORE libMIOpen / libhsa-runtime are loaded.
+        # MIOpen's default NORMAL find mode runs live kernel benchmarking
+        # (EvaluateInvokers), which fails with "Invalid elapsed time detected"
+        # on RDNA 3.5 / newer ROCm stacks and stalls startup. FAST mode uses
+        # FindDB/heuristic lookup and can still be overridden by the user.
+        os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
+
+        # Prebuilt onnxruntime-rocm (<=1.22) wheels do not include gfx115x
+        # (RDNA 3.5: Strix Point / Strix Halo) code objects and fail with
+        # hipErrorInvalidDeviceFunction unless overridden to gfx1100.
+        if _has_rocm_ep_so and not _has_migraphx_ep_so and "HSA_OVERRIDE_GFX_VERSION" not in os.environ:
+            for _kfd_prop in sorted(glob.glob("/sys/class/kfd/kfd/topology/nodes/*/properties")):
+                try:
+                    with open(_kfd_prop, "r", encoding="utf-8") as _fh:
+                        for _line in _fh:
+                            if _line.startswith("gfx_target_version "):
+                                _gfx = int(_line.split()[1])
+                                if 110500 <= _gfx < 110600:
+                                    _gfx_major = _gfx // 10000
+                                    _gfx_minor = (_gfx // 100) % 100
+                                    _gfx_step = _gfx % 100
+                                    os.environ["HSA_OVERRIDE_GFX_VERSION"] = "11.0.0"
+                                    print(
+                                        f"[startup] AMD RDNA 3.5 GPU (gfx{_gfx_major}{_gfx_minor}{_gfx_step}) "
+                                        "detected with ROCMExecutionProvider; setting HSA_OVERRIDE_GFX_VERSION=11.0.0",
+                                        flush=True,
+                                    )
+                                    break
+                except (OSError, ValueError):
+                    pass
+                if "HSA_OVERRIDE_GFX_VERSION" in os.environ:
+                    break
+
+    _rocm_lib_dirs = []
+    for _env_key in ("ROCM_PATH", "ROCM_HOME"):
+        _rocm_root = os.environ.get(_env_key)
+        if _rocm_root:
+            _candidate = os.path.join(_rocm_root, "lib")
+            if os.path.isdir(_candidate) and _candidate not in _rocm_lib_dirs:
+                _rocm_lib_dirs.append(_candidate)
+    if _has_rocm_ort_so and os.path.isdir("/opt/rocm/lib") and "/opt/rocm/lib" not in _rocm_lib_dirs:
+        _rocm_lib_dirs.append("/opt/rocm/lib")
+    for _site in _site_dirs:
+        for _pattern in ("_rocm_sdk_*", "rocm_sdk_*"):
+            for _sdk_dir in sorted(glob.glob(os.path.join(_site, _pattern))):
+                _candidate = os.path.join(_sdk_dir, "lib")
+                if os.path.isdir(_candidate) and _candidate not in _rocm_lib_dirs:
+                    _rocm_lib_dirs.append(_candidate)
+
+    _ROCM_CORE_LIBS = (
+        "libamdhip64.so*",
+        "libhipblas.so*",
+        "libMIOpen.so*",
+        "libhipfft.so*",
+        "librocm_smi64.so*",
+        "libroctracer64.so*",
+        "libmigraphx_c.so*",
+    )
+    for _lib_dir in _rocm_lib_dirs:
+        _prepend_ld_library_path(_lib_dir)
+        # Preload only the core runtime libraries needed by ORT's ROCm/MIGraphX
+        # providers so we avoid loading hundreds of unrelated ROCm/LLVM libs.
+        for _lib_glob in _ROCM_CORE_LIBS:
+            for _so in sorted(glob.glob(os.path.join(_lib_dir, _lib_glob))):
+                if not os.path.isfile(_so):
+                    continue
                 try:
                     ctypes.CDLL(_so, mode=ctypes.RTLD_GLOBAL)
+                    break
                 except OSError:
                     pass
 

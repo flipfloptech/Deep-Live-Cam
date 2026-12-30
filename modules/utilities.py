@@ -196,6 +196,12 @@ def extract_frames(target_path: str, fps_str: str = None) -> None:
     )
 
 
+def _find_vaapi_device() -> str | None:
+    """Return the first DRM render node for VAAPI hardware encoding on Linux."""
+    nodes = sorted(glob.glob("/dev/dri/renderD*"))
+    return nodes[0] if nodes else None
+
+
 def create_video(target_path: str, fps: float = 30.0, fps_str: str = None) -> bool:
     """Create video with hardware-accelerated encoding and optimized settings."""
     temp_output_path = get_temp_output_path(target_path)
@@ -204,6 +210,11 @@ def create_video(target_path: str, fps: float = 30.0, fps_str: str = None) -> bo
     # Determine optimal encoder based on available hardware
     encoder = modules.globals.video_encoder
     encoder_options = []
+    vaapi_device = None
+    has_rocm = any(
+        p in modules.globals.execution_providers
+        for p in ("ROCMExecutionProvider", "MIGraphXExecutionProvider")
+    )
     
     # GPU-accelerated encoding options
     if 'CUDAExecutionProvider' in modules.globals.execution_providers:
@@ -246,7 +257,14 @@ def create_video(target_path: str, fps: float = 30.0, fps_str: str = None) -> bo
                 "-qp_i", str(modules.globals.video_quality),
                 "-qp_p", str(modules.globals.video_quality),
             ]
-    else:
+    elif has_rocm and encoder in ('libx264', 'libx265'):
+        # AMD GPU encoding via VAAPI on Linux
+        vaapi_device = _find_vaapi_device()
+        if vaapi_device:
+            encoder = 'h264_vaapi' if encoder == 'libx264' else 'hevc_vaapi'
+            encoder_options = ["-qp", str(modules.globals.video_quality)]
+
+    if not encoder_options:
         # CPU encoding with optimized settings
         if encoder == 'libx264':
             encoder_options = [
@@ -270,28 +288,39 @@ def create_video(target_path: str, fps: float = 30.0, fps_str: str = None) -> bo
     r_value = fps_str if fps_str else str(fps)
 
     # Build ffmpeg command
-    ffmpeg_args = [
+    ffmpeg_args = []
+    if vaapi_device and encoder in ('h264_vaapi', 'hevc_vaapi'):
+        ffmpeg_args.extend(["-vaapi_device", vaapi_device])
+    ffmpeg_args.extend([
         "-r", r_value,
         "-i", os.path.join(temp_directory_path, "%04d.png"),
         "-c:v", encoder,
-    ]
+    ])
     
     # Add encoder-specific options
     ffmpeg_args.extend(encoder_options)
     
     # Add common options
-    ffmpeg_args.extend([
-        "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",  # Enable fast start for web playback
-        "-vf", "colorspace=bt709:iall=bt601-6-625:fast=1",
-        "-y",
-        temp_output_path,
-    ])
+    if vaapi_device and encoder in ('h264_vaapi', 'hevc_vaapi'):
+        ffmpeg_args.extend([
+            "-movflags", "+faststart",  # Enable fast start for web playback
+            "-vf", "colorspace=bt709:iall=bt601-6-625:fast=1,format=nv12,hwupload",
+            "-y",
+            temp_output_path,
+        ])
+    else:
+        ffmpeg_args.extend([
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",  # Enable fast start for web playback
+            "-vf", "colorspace=bt709:iall=bt601-6-625:fast=1",
+            "-y",
+            temp_output_path,
+        ])
     
     # Try with hardware encoder first, fallback to software if it fails
     success = run_ffmpeg(ffmpeg_args)
     
-    if not success and encoder in ['h264_nvenc', 'hevc_nvenc', 'h264_amf', 'hevc_amf']:
+    if not success and encoder in ['h264_nvenc', 'hevc_nvenc', 'h264_amf', 'hevc_amf', 'h264_vaapi', 'hevc_vaapi']:
         # Fallback to software encoding
         print(f"Hardware encoding with {encoder} failed, falling back to software encoding...")
         fallback_encoder = 'libx264' if 'h264' in encoder else 'libx265'

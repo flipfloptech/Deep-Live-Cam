@@ -251,7 +251,7 @@ def pre_check() -> bool:
     from modules.model_downloader import ensure_any
 
     variants = ["inswapper_128.onnx", "inswapper_128_fp16.onnx"]
-    if _HAS_TORCH_CUDA:
+    if _HAS_TORCH_CUDA or _has_rocm_provider():
         variants.reverse()
     if ensure_any(variants) is None:
         update_status(
@@ -289,7 +289,7 @@ def get_face_swapper() -> Any:
             # older GPUs (e.g. GTX 16xx) where FP16 can produce NaN.
             fp32_path = os.path.join(models_dir, "inswapper_128.onnx")
             fp16_path = os.path.join(models_dir, "inswapper_128_fp16.onnx")
-            use_fp16 = _HAS_TORCH_CUDA and os.path.exists(fp16_path)
+            use_fp16 = (_HAS_TORCH_CUDA or _has_rocm_provider()) and os.path.exists(fp16_path)
             if use_fp16:
                 model_path = fp16_path
             elif os.path.exists(fp32_path):
@@ -307,6 +307,12 @@ def get_face_swapper() -> Any:
             if IS_APPLE_SILICON:
                 from modules.onnx_optimize import optimize_for_coreml
                 model_path = optimize_for_coreml(model_path)
+            elif any(
+                (p[0] if isinstance(p, tuple) else p) == "ROCMExecutionProvider"
+                for p in modules.globals.execution_providers
+            ):
+                from modules.onnx_optimize import optimize_for_rocm
+                model_path = optimize_for_rocm(model_path)
 
             update_status(f"Loading face swapper model from: {model_path}", NAME)
             try:
@@ -324,9 +330,9 @@ def get_face_swapper() -> Any:
                                 "EnableOnSubgraphs": 1,
                             }
                         ))
-                    elif p == "CUDAExecutionProvider":
-                        # Use bare provider — ONNX Runtime defaults are
-                        # fastest on modern GPUs (Blackwell/sm_120).
+                    elif p in ("CUDAExecutionProvider", "ROCMExecutionProvider", "MIGraphXExecutionProvider"):
+                        # Use bare provider — ONNX Runtime defaults avoid
+                        # architecture- or version-specific option mismatches.
                         providers_config.append(p)
                     elif p == "OpenVINOExecutionProvider":
                         providers_config.append(OPENVINO_PROVIDER_CONFIG)
@@ -358,6 +364,14 @@ try:
         _HAS_TORCH_CUDA = True
 except ImportError:
     pass
+
+
+def _has_rocm_provider() -> bool:
+    return any(
+        (p[0] if isinstance(p, tuple) else p)
+        in ("ROCMExecutionProvider", "MIGraphXExecutionProvider")
+        for p in getattr(modules.globals, "execution_providers", [])
+    )
 
 # Cache for paste-back
 _paste_cache = {

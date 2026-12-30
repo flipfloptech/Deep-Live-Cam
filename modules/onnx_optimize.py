@@ -553,3 +553,198 @@ def _preserve_emap_position(model, numpy_helper):
         del graph.initializer[:]
         graph.initializer.extend(inits)
         graph.initializer.append(emap_init)
+
+
+# ---------------------------------------------------------------------------
+# ROCm (Wave32 / RDNA3+) correctness passes
+# ---------------------------------------------------------------------------
+
+def optimize_for_rocm(model_path: str) -> str:
+    """Return path to a ROCm-safe ONNX model cached next to *model_path*.
+
+    ONNX Runtime's ``ROCMExecutionProvider`` (<=1.22) ships reduction kernels
+    (``ReduceMean`` / ``ReduceSum``) that assume Wave64 wavefronts and produce
+    silently corrupted outputs on Wave32 RDNA3 / RDNA3.5 GPUs (e.g. returning
+    2.0 for ``ReduceMean(ones)``).
+
+    This pass rewrites affected reductions into bit-accurate equivalents that
+    run through MIOpen pooling or hipBLAS GEMM:
+
+    - 4D ``ReduceMean(axes=[2, 3], keepdims=1)`` → ``GlobalAveragePool``
+    - Trailing-axis ``ReduceSum`` / ``ReduceMean`` with known static shape →
+      ``Reshape`` → ``MatMul(ones / scale)`` → ``Reshape``
+
+    Cached on disk with a ``_rocm`` suffix so the rewrite is paid once.
+    """
+    base, ext = os.path.splitext(model_path)
+    optimized_path = f"{base}_rocm{ext}"
+    if os.path.exists(optimized_path):
+        if os.path.getmtime(optimized_path) >= os.path.getmtime(model_path):
+            return optimized_path
+
+    import onnx
+    from onnx import numpy_helper
+
+    model = onnx.load(model_path)
+    if not _rewrite_rocm_reductions(model):
+        return model_path
+
+    _preserve_emap_position(model, numpy_helper)
+
+    tmp_path = f"{optimized_path}.tmp.{os.getpid()}"
+    try:
+        onnx.save(model, tmp_path)
+        os.replace(tmp_path, optimized_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    return optimized_path
+
+
+def _extract_reduce_axes(node, const_ints: dict) -> list | None:
+    """Return reduction axes from either attribute (older opsets) or input[1]."""
+    for attr in node.attribute:
+        if attr.name == "axes":
+            return list(attr.ints)
+    if len(node.input) >= 2 and node.input[1] in const_ints:
+        return list(const_ints[node.input[1]])
+    return None
+
+
+def _rewrite_rocm_reductions(model) -> bool:
+    """Rewrite ReduceMean / ReduceSum ops that hit ORT ROCm Wave32 bugs."""
+    from onnx import TensorProto, helper, numpy_helper, shape_inference
+
+    try:
+        inferred = shape_inference.infer_shapes(model)
+    except Exception:
+        inferred = model
+
+    graph = model.graph
+
+    # Collect static tensor shapes and element types from inferred model.
+    tensor_info: dict = {}
+    for vi in (
+        list(inferred.graph.value_info)
+        + list(inferred.graph.input)
+        + list(inferred.graph.output)
+    ):
+        tt = vi.type.tensor_type
+        if not tt.HasField("shape"):
+            continue
+        dims = [d.dim_value for d in tt.shape.dim]
+        tensor_info[vi.name] = (dims, tt.elem_type)
+
+    # Collect constant integer tensors (for opset >= 13/18 axes input).
+    const_ints: dict = {}
+    for init in graph.initializer:
+        if init.data_type in (TensorProto.INT64, TensorProto.INT32):
+            const_ints[init.name] = [int(v) for v in numpy_helper.to_array(init).ravel()]
+    for n in graph.node:
+        if n.op_type == "Constant" and n.output:
+            for attr in n.attribute:
+                if attr.name == "value" and attr.t.data_type in (TensorProto.INT64, TensorProto.INT32):
+                    const_ints[n.output[0]] = [int(v) for v in numpy_helper.to_array(attr.t).ravel()]
+
+    new_nodes = []
+    extra_inits = []
+    rewrote = 0
+
+    for idx, node in enumerate(graph.node):
+        if node.op_type not in ("ReduceMean", "ReduceSum"):
+            new_nodes.append(node)
+            continue
+
+        axes = _extract_reduce_axes(node, const_ints)
+        keepdims = 1
+        for attr in node.attribute:
+            if attr.name == "keepdims":
+                keepdims = int(attr.i)
+
+        in_info = tensor_info.get(node.input[0])
+        out_info = tensor_info.get(node.output[0])
+        if in_info is None or not axes:
+            new_nodes.append(node)
+            continue
+
+        dims, elem_type = in_info
+        rank = len(dims)
+        if rank == 0:
+            new_nodes.append(node)
+            continue
+        norm_axes = sorted(a % rank for a in axes)
+
+        # Case 1: 4D spatial ReduceMean(axes=[2, 3], keepdims=1) → GlobalAveragePool
+        if (
+            node.op_type == "ReduceMean"
+            and rank == 4
+            and norm_axes == [2, 3]
+            and keepdims == 1
+        ):
+            new_nodes.append(
+                helper.make_node(
+                    "GlobalAveragePool",
+                    inputs=[node.input[0]],
+                    outputs=[node.output[0]],
+                    name=f"{node.name or 'reduce'}_rocm_gap_{idx}",
+                )
+            )
+            rewrote += 1
+            continue
+
+        # Case 2: Trailing-axis ReduceSum / ReduceMean with static positive dims
+        # → Reshape([outer, inner]) → MatMul(ones_or_inv_inner) → Reshape(out_shape)
+        k_start = norm_axes[0]
+        if (
+            out_info is not None
+            and norm_axes == list(range(k_start, rank))
+            and all(d > 0 for d in dims)
+            and all(d > 0 for d in out_info[0])
+            and elem_type in (TensorProto.FLOAT, TensorProto.FLOAT16)
+        ):
+            outer = int(np.prod(dims[:k_start])) if k_start > 0 else 1
+            inner = int(np.prod(dims[k_start:]))
+            np_dtype = np.float16 if elem_type == TensorProto.FLOAT16 else np.float32
+            weight_val = (1.0 / inner) if node.op_type == "ReduceMean" else 1.0
+
+            sh1_name = f"_rocm_red_sh1_{idx}"
+            w_name = f"_rocm_red_w_{idx}"
+            sh2_name = f"_rocm_red_sh2_{idx}"
+            extra_inits.append(
+                numpy_helper.from_array(np.array([outer, inner], dtype=np.int64), name=sh1_name)
+            )
+            extra_inits.append(
+                numpy_helper.from_array(np.full((inner, 1), weight_val, dtype=np_dtype), name=w_name)
+            )
+            extra_inits.append(
+                numpy_helper.from_array(np.array(out_info[0], dtype=np.int64), name=sh2_name)
+            )
+
+            flat_out = f"{node.output[0]}_rocm_flat_{idx}"
+            mm_out = f"{node.output[0]}_rocm_mm_{idx}"
+            prefix = node.name or f"reduce_{idx}"
+            new_nodes.append(
+                helper.make_node("Reshape", [node.input[0], sh1_name], [flat_out], name=f"{prefix}_r1")
+            )
+            new_nodes.append(
+                helper.make_node("MatMul", [flat_out, w_name], [mm_out], name=f"{prefix}_mm")
+            )
+            new_nodes.append(
+                helper.make_node("Reshape", [mm_out, sh2_name], [node.output[0]], name=f"{prefix}_r2")
+            )
+            rewrote += 1
+            continue
+
+        new_nodes.append(node)
+
+    if rewrote == 0:
+        return False
+
+    del graph.node[:]
+    graph.node.extend(new_nodes)
+    graph.initializer.extend(extra_inits)
+    return True

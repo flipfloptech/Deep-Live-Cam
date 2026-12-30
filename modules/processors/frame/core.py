@@ -168,6 +168,11 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float, fps_
     encoder = modules.globals.video_encoder
     encoder_options: List[str] = []
     is_hw_encoder = False
+    vaapi_device: str | None = None
+    has_rocm = any(
+        p in modules.globals.execution_providers
+        for p in ('ROCMExecutionProvider', 'MIGraphXExecutionProvider')
+    )
 
     if 'CUDAExecutionProvider' in modules.globals.execution_providers:
         if encoder == 'libx264':
@@ -201,6 +206,13 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float, fps_
                 '-qp_i', str(modules.globals.video_quality),
                 '-qp_p', str(modules.globals.video_quality),
             ]
+    elif has_rocm and encoder in ('libx264', 'libx265'):
+        from modules.utilities import _find_vaapi_device
+        vaapi_device = _find_vaapi_device()
+        if vaapi_device:
+            encoder = 'h264_vaapi' if encoder == 'libx264' else 'hevc_vaapi'
+            is_hw_encoder = True
+            encoder_options = ['-qp', str(modules.globals.video_quality)]
 
     if not is_hw_encoder:
         if encoder == 'libx264':
@@ -222,18 +234,26 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float, fps_
             ]
 
     # --- Attempt pipeline (hw encoder first, then sw fallback) ---
-    encoders_to_try = [(encoder, encoder_options)]
+    encoders_to_try = [(encoder, encoder_options, vaapi_device)]
     if is_hw_encoder:
-        # Software fallback
-        sw_encoder = 'libx264'
-        sw_options = [
-            '-preset', 'medium',
-            '-crf', str(modules.globals.video_quality),
-            '-tune', 'film',
-        ]
-        encoders_to_try.append((sw_encoder, sw_options))
+        # Software fallback matching requested codec
+        if 'hevc' in encoder:
+            sw_encoder = 'libx265'
+            sw_options = [
+                '-preset', 'medium',
+                '-crf', str(modules.globals.video_quality),
+                '-x265-params', 'log-level=error',
+            ]
+        else:
+            sw_encoder = 'libx264'
+            sw_options = [
+                '-preset', 'medium',
+                '-crf', str(modules.globals.video_quality),
+                '-tune', 'film',
+            ]
+        encoders_to_try.append((sw_encoder, sw_options, None))
 
-    for attempt, (enc, enc_opts) in enumerate(encoders_to_try):
+    for attempt, (enc, enc_opts, enc_vaapi) in enumerate(encoders_to_try):
         # Reset interpolation state on retry
         if attempt > 0:
             for fp in frame_processors:
@@ -244,7 +264,7 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float, fps_
             target_path, temp_output_path, fps, fps_str or detect_fps_ratio(target_path),
             source_face, frame_processors,
             width, height, frame_size, total_frames,
-            enc, enc_opts,
+            enc, enc_opts, vaapi_device=enc_vaapi,
         )
         if success:
             return True
@@ -269,6 +289,7 @@ def _run_pipe_pipeline(
     total_frames: int,
     encoder: str,
     encoder_options: List[str],
+    vaapi_device: str | None = None,
 ) -> bool:
     """Run the FFmpeg-pipe read → process → encode pipeline once."""
 
@@ -289,23 +310,34 @@ def _run_pipe_pipeline(
     ]
 
     # --- Writer: encode raw BGR24 from stdin ---
-    writer_cmd = [
-        'ffmpeg', '-hide_banner',
+    writer_cmd = ['ffmpeg', '-hide_banner']
+    use_vaapi = bool(vaapi_device and encoder in ('h264_vaapi', 'hevc_vaapi'))
+    if use_vaapi:
+        writer_cmd.extend(['-vaapi_device', vaapi_device])
+    writer_cmd.extend([
         '-f', 'rawvideo',
         '-pix_fmt', 'bgr24',
         '-s', f'{width}x{height}',
         '-r', fps_str,
         '-i', '-',
         '-c:v', encoder,
-    ]
-    writer_cmd.extend(encoder_options)
-    writer_cmd.extend([
-        '-pix_fmt', 'yuv420p',
-        '-movflags', '+faststart',
-        '-vf', 'colorspace=bt709:iall=bt601-6-625:fast=1',
-        '-v', 'error',
-        '-y', temp_output_path,
     ])
+    writer_cmd.extend(encoder_options)
+    if use_vaapi:
+        writer_cmd.extend([
+            '-movflags', '+faststart',
+            '-vf', 'colorspace=bt709:iall=bt601-6-625:fast=1,format=nv12,hwupload',
+            '-v', 'error',
+            '-y', temp_output_path,
+        ])
+    else:
+        writer_cmd.extend([
+            '-pix_fmt', 'yuv420p',
+            '-movflags', '+faststart',
+            '-vf', 'colorspace=bt709:iall=bt601-6-625:fast=1',
+            '-v', 'error',
+            '-y', temp_output_path,
+        ])
 
     reader = None
     writer = None

@@ -24,10 +24,12 @@ THREAD_SEMAPHORE = threading.Semaphore(min(max(1, (os.cpu_count() or 1)), 8))
 
 
 def build_provider_config(providers=None):
-    """Wrap raw provider name strings with optimised CUDA / CoreML options.
+    """Wrap raw provider name strings with optimised provider options.
 
     Providers that are already ``(name, options_dict)`` tuples are passed
-    through unchanged.  Non-CUDA providers are left as bare strings.
+    through unchanged.  CUDA, ROCm, and MIGraphX are passed as bare provider
+    strings to rely on ONNX Runtime defaults and avoid version-specific option
+    mismatches that trigger silent CPU fallback.
     """
     if providers is None:
         providers = modules.globals.execution_providers
@@ -37,11 +39,10 @@ def build_provider_config(providers=None):
         if isinstance(p, tuple):
             # Already configured – pass through
             config.append(p)
-        elif p == "CUDAExecutionProvider":
-            # Use bare provider — ONNX Runtime's defaults are fastest on
-            # modern GPUs (Blackwell/sm_120).  Custom options like
-            # EXHAUSTIVE cudnn_conv_algo_search hurt performance on these
-            # architectures.
+        elif p in ("CUDAExecutionProvider", "ROCMExecutionProvider", "MIGraphXExecutionProvider"):
+            # Use bare provider — ONNX Runtime defaults avoid architecture- or
+            # version-specific option mismatches (e.g. EXHAUSTIVE search or
+            # unrecognized MIGraphX option keys).
             config.append(p)
         elif p == "CoreMLExecutionProvider" and IS_APPLE_SILICON:
             config.append((
@@ -63,14 +64,16 @@ def build_provider_config(providers=None):
 def run_inference(session: onnxruntime.InferenceSession,
                   input_name: str,
                   input_tensor: "np.ndarray") -> "np.ndarray":
-    """Run ONNX inference, using IO binding when a CUDA session is active.
+    """Run ONNX inference, using IO binding when a CUDA or ROCm session is active.
 
     IO binding avoids redundant host↔device copies by transferring the
     input tensor directly to GPU memory and letting ONNX Runtime allocate
-    the output on the device.  Falls back to the standard ``session.run``
-    path for non-CUDA providers or if binding fails.
+    the output on the device.  ONNX Runtime uses ``"cuda"`` as the GPU
+    device identifier for both CUDA and ROCm providers.  Falls back to the
+    standard ``session.run`` path for other providers or if binding fails.
     """
-    if "CUDAExecutionProvider" in session.get_providers():
+    active_providers = session.get_providers()
+    if "CUDAExecutionProvider" in active_providers or "ROCMExecutionProvider" in active_providers:
         try:
             io_binding = session.io_binding()
 
@@ -117,6 +120,12 @@ def create_onnx_session(model_path: str) -> onnxruntime.InferenceSession:
         model_path = optimize_for_coreml(model_path, input_shape=input_shape)
 
     providers = build_provider_config()
+    if not IS_APPLE_SILICON and any(
+        (p[0] if isinstance(p, tuple) else p) == "ROCMExecutionProvider"
+        for p in providers
+    ):
+        from modules.onnx_optimize import optimize_for_rocm
+        model_path = optimize_for_rocm(model_path)
     session_options = onnxruntime.SessionOptions()
     session_options.graph_optimization_level = (
         onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL

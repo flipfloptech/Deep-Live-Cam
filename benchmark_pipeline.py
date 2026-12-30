@@ -22,6 +22,10 @@ platform_info.print_banner()
 # Pick providers based on what's actually available on this machine.
 if platform_info.HAS_CUDA_PROVIDER:
     _providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+elif platform_info.HAS_ROCM_PROVIDER:
+    _providers = ["ROCMExecutionProvider", "CPUExecutionProvider"]
+elif platform_info.HAS_MIGRAPHX_PROVIDER:
+    _providers = ["MIGraphXExecutionProvider", "CPUExecutionProvider"]
 elif platform_info.HAS_COREML_PROVIDER:
     _providers = ["CoreMLExecutionProvider", "CPUExecutionProvider"]
 else:

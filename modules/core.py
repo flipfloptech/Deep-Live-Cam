@@ -25,12 +25,10 @@ except ImportError:
 
 import modules.globals
 import modules.metadata
+import modules.platform_info
 import modules.ui as ui
 from modules.processors.frame.core import get_frame_processors_modules, process_video_in_memory
 from modules.utilities import has_image_extension, is_image, is_video, detect_fps, get_processing_fps_ratio, create_video, extract_frames, get_temp_frame_paths, finalize_output, create_temp, clean_temp, normalize_output_path
-
-if HAS_TORCH and 'ROCMExecutionProvider' in modules.globals.execution_providers:
-    del torch
 
 warnings.filterwarnings('ignore', category=FutureWarning, module='insightface')
 if HAS_TORCH:
@@ -57,7 +55,14 @@ def parse_args() -> None:
     program.add_argument('--live-mirror', help='The live camera display as you see it in the front-facing camera frame', dest='live_mirror', action='store_true', default=False)
     program.add_argument('--live-resizable', help='The live camera frame is resizable', dest='live_resizable', action='store_true', default=False)
     program.add_argument('--max-memory', help='maximum amount of RAM in GB', dest='max_memory', type=int, default=suggest_max_memory())
-    program.add_argument('--execution-provider', help='execution provider', dest='execution_provider', default=[suggest_default_execution_provider()], choices=suggest_execution_providers(), nargs='+')
+    available_providers = suggest_execution_providers()
+    program.add_argument(
+        '--execution-provider',
+        help=f"execution provider (available: {', '.join(available_providers)})",
+        dest='execution_provider',
+        default=[suggest_default_execution_provider()],
+        nargs='+',
+    )
     program.add_argument('--execution-threads', help='number of execution threads', dest='execution_threads', type=int, default=None)
     program.add_argument('--det-size', help='face detection input size (160, 320, or 640)', dest='det_size', type=int, default=modules.globals.DEFAULT_DET_SIZE, choices=[160, 320, 640])
     program.add_argument('-v', '--version', action='version', version=f'{modules.metadata.name} {modules.metadata.version}')
@@ -69,6 +74,25 @@ def parse_args() -> None:
     program.add_argument('--gpu-threads', help=argparse.SUPPRESS, dest='gpu_threads_deprecated', type=int)
 
     args = program.parse_args()
+
+    invalid_providers = [p for p in args.execution_provider if p not in available_providers]
+    if invalid_providers:
+        choices_str = ', '.join(repr(c) for c in available_providers)
+        msg = (
+            f"argument --execution-provider: invalid choice: {invalid_providers[0]!r} "
+            f"(choose from {choices_str})"
+        )
+        if any(p in ('rocm', 'migraphx') for p in invalid_providers):
+            conflict = modules.platform_info.detect_provider_conflict()
+            if conflict:
+                msg += f"\n{conflict}"
+            else:
+                msg += (
+                    "\nAMD ROCm support requires a ROCm build of ONNX Runtime. "
+                    "Uninstall any conflicting onnxruntime/onnxruntime-gpu package and "
+                    "install requirements-rocm.txt (or a MIGraphX-enabled ONNX Runtime build)."
+                )
+        program.error(msg)
 
     modules.globals.source_path = args.source_path
     modules.globals.target_path = args.target_path
@@ -117,7 +141,7 @@ def parse_args() -> None:
         print('\033[33mArgument --gpu-vendor nvidia is deprecated. Use --execution-provider cuda instead.\033[0m')
         modules.globals.execution_providers = decode_execution_providers(['cuda'])
     if args.gpu_vendor_deprecated == 'amd':
-        print('\033[33mArgument --gpu-vendor amd is deprecated. Use --execution-provider cuda instead.\033[0m')
+        print('\033[33mArgument --gpu-vendor amd is deprecated. Use --execution-provider rocm instead.\033[0m')
         modules.globals.execution_providers = decode_execution_providers(['rocm'])
     if args.gpu_threads_deprecated:
         print('\033[33mArgument --gpu-threads is deprecated. Use --execution-threads instead.\033[0m')
@@ -129,8 +153,16 @@ def encode_execution_providers(execution_providers: List[str]) -> List[str]:
 
 
 def decode_execution_providers(execution_providers: List[str]) -> List[str]:
-    return [provider for provider, encoded_execution_provider in zip(onnxruntime.get_available_providers(), encode_execution_providers(onnxruntime.get_available_providers()))
-            if any(execution_provider in encoded_execution_provider for execution_provider in execution_providers)]
+    available = onnxruntime.get_available_providers()
+    encoded = encode_execution_providers(available)
+    requested = list(execution_providers)
+    if 'rocm' in requested and 'rocm' not in encoded and 'migraphx' in encoded:
+        requested = ['migraphx' if ep == 'rocm' else ep for ep in requested]
+    return [
+        provider
+        for provider, encoded_execution_provider in zip(available, encoded)
+        if any(execution_provider in encoded_execution_provider for execution_provider in requested)
+    ]
 
 
 def suggest_max_memory() -> int:
@@ -140,16 +172,21 @@ def suggest_max_memory() -> int:
 
 
 def suggest_default_execution_provider() -> str:
-    """Pick the best available provider: cuda > rocm > coreml > openvino > dml > cpu."""
+    """Pick the best available provider: cuda > rocm > migraphx > coreml > openvino > dml > cpu."""
     available = encode_execution_providers(onnxruntime.get_available_providers())
-    for pref in ('cuda', 'rocm', 'coreml', 'openvino', 'dml'):
+    for pref in ('cuda', 'rocm', 'migraphx', 'coreml', 'openvino', 'dml'):
         if pref in available:
             return pref
     return 'cpu'
 
 
 def suggest_execution_providers() -> List[str]:
-    return encode_execution_providers(onnxruntime.get_available_providers())
+    available = encode_execution_providers(onnxruntime.get_available_providers())
+    if 'migraphx' in available and 'rocm' not in available:
+        # ONNX Runtime >= 1.23 replaced ROCMExecutionProvider with
+        # MIGraphXExecutionProvider on AMD ROCm; keep 'rocm' accepted as an alias.
+        available.insert(available.index('migraphx'), 'rocm')
+    return available
 
 
 def suggest_execution_threads() -> int:
@@ -162,6 +199,8 @@ def suggest_execution_threads() -> int:
     if 'DmlExecutionProvider' in modules.globals.execution_providers:
         return 1
     if 'ROCMExecutionProvider' in modules.globals.execution_providers:
+        return 1
+    if 'MIGraphXExecutionProvider' in modules.globals.execution_providers:
         return 1
     if 'CUDAExecutionProvider' in modules.globals.execution_providers:
         return 2
@@ -195,7 +234,14 @@ def limit_resources() -> None:
 
 
 def release_resources() -> None:
-    if 'CUDAExecutionProvider' in modules.globals.execution_providers and HAS_TORCH:
+    if (
+        any(
+            p in modules.globals.execution_providers
+            for p in ('CUDAExecutionProvider', 'ROCMExecutionProvider', 'MIGraphXExecutionProvider')
+        )
+        and HAS_TORCH
+        and torch.cuda.is_available()
+    ):
         torch.cuda.empty_cache()
 
 
