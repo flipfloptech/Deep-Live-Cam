@@ -111,7 +111,15 @@ class VideoCapturer:
                 ]
                 self.cap = _open_windows_camera(self.device_index, open_params)
             elif platform.system() == "Linux":
-                self.cap = cv2.VideoCapture(f"/dev/video{self.device_index}")
+                # Explicitly request CAP_V4L2 on Linux. Passing a "/dev/videoN"
+                # path with CAP_ANY lets OpenCV choose CAP_FFMPEG, which ignores
+                # CAP_PROP_FRAME_WIDTH/HEIGHT/FOURCC/FPS and logs
+                # "ioctl(VIDIOC_QBUF): Bad file descriptor" on release.
+                device_path = f"/dev/video{self.device_index}"
+                self.cap = cv2.VideoCapture(device_path, cv2.CAP_V4L2)
+                if not self.cap.isOpened():
+                    self.cap.release()
+                    self.cap = cv2.VideoCapture(device_path)
             else:
                 self.cap = cv2.VideoCapture(self.device_index)
 
@@ -124,6 +132,8 @@ class VideoCapturer:
                 self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
                 self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
                 self.cap.set(cv2.CAP_PROP_FPS, fps)
+                if platform.system() == "Linux":
+                    self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
             # Read back resolution (usually reliable)
             self.actual_width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))

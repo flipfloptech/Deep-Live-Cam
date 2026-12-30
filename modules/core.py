@@ -27,6 +27,7 @@ import modules.globals
 import modules.metadata
 import modules.platform_info
 import modules.ui as ui
+from modules import v4l2_output
 from modules.processors.frame.core import get_frame_processors_modules, process_video_in_memory
 from modules.utilities import has_image_extension, is_image, is_video, detect_fps, get_processing_fps_ratio, create_video, extract_frames, get_temp_frame_paths, finalize_output, create_temp, clean_temp, normalize_output_path
 
@@ -54,6 +55,10 @@ def parse_args() -> None:
     program.add_argument('-l', '--lang', help='Ui language', default="en")
     program.add_argument('--live-mirror', help='The live camera display as you see it in the front-facing camera frame', dest='live_mirror', action='store_true', default=False)
     program.add_argument('--live-resizable', help='The live camera frame is resizable', dest='live_resizable', action='store_true', default=False)
+    program.add_argument('--v4l2-output', help='Linux V4L2 virtual camera device for live output (e.g. /dev/video1 or auto)', dest='v4l2_output', default=None)
+    program.add_argument('--live-preview', help='also show the preview window when streaming to --v4l2-output', dest='live_preview', action='store_true', default=False)
+    program.add_argument('--camera', help='input camera index for headless live V4L2 mode (e.g. 0)', dest='camera_index', type=int, default=None)
+    program.add_argument('--capture-resolution', help='webcam capture resolution as WxH (e.g. 1280x720)', dest='capture_resolution', default=None)
     program.add_argument('--max-memory', help='maximum amount of RAM in GB', dest='max_memory', type=int, default=suggest_max_memory())
     available_providers = suggest_execution_providers()
     program.add_argument(
@@ -110,6 +115,27 @@ def parse_args() -> None:
     modules.globals.video_quality = args.video_quality
     modules.globals.live_mirror = args.live_mirror
     modules.globals.live_resizable = args.live_resizable
+    if args.v4l2_output is not None:
+        v4l2_dev = args.v4l2_output
+        if v4l2_dev.lower() == 'auto':
+            detected = v4l2_output.list_virtual_camera_devices()
+            if not detected:
+                program.error(
+                    "No V4L2 virtual camera device found. Load v4l2loopback first, e.g.:\n"
+                    "  sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"Deep-Live-Cam\""
+                )
+            v4l2_dev = detected[0].path
+        modules.globals.live_v4l2_device = v4l2_dev
+    if args.live_preview:
+        modules.globals.live_show_preview = True
+    modules.globals.live_camera_index = args.camera_index
+    if args.capture_resolution is not None:
+        parts = args.capture_resolution.lower().split('x')
+        if len(parts) != 2 or not all(p.isdigit() and int(p) > 0 for p in parts):
+            program.error(
+                f"argument --capture-resolution: expected WxH (e.g. 1280x720), got {args.capture_resolution!r}"
+            )
+        modules.globals.capture_resolution = (int(parts[0]), int(parts[1]))
     modules.globals.max_memory = args.max_memory
     modules.globals.execution_providers = decode_execution_providers(args.execution_provider)
     modules.globals.execution_threads = args.execution_threads
@@ -380,6 +406,76 @@ def start() -> None:
         update_status('Processing to video failed!')
 
 
+def start_live_v4l2() -> None:
+    """Headless live camera -> face swap -> Linux V4L2 virtual camera loop."""
+    import queue
+    import threading
+
+    v4l2_device = modules.globals.live_v4l2_device
+    if not v4l2_device:
+        update_status('No V4L2 output device specified.')
+        return
+    if not v4l2_output.is_supported():
+        update_status('V4L2 virtual camera output is only supported on Linux.')
+        return
+    if not modules.globals.source_path or not os.path.isfile(modules.globals.source_path):
+        update_status(f'Source image not found: {modules.globals.source_path}')
+        return
+
+    camera_index = modules.globals.live_camera_index
+    if camera_index is None:
+        cams = v4l2_output.list_capture_devices()
+        camera_index = cams[0].index if cams else 0
+
+    from modules.face_analyser import get_face_analyser
+    from modules.processors.frame.face_swapper import get_face_swapper
+    get_face_analyser()
+    if 'face_swapper' in modules.globals.frame_processors and get_face_swapper() is None:
+        return
+
+    cap, vcam = ui._open_capture_and_vcam(camera_index, v4l2_device)
+    if cap is None or vcam is None:
+        return
+
+    capture_queue: queue.Queue = queue.Queue(maxsize=2)
+    stop_event = threading.Event()
+
+    def _request_stop(_signum, _frame):
+        stop_event.set()
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM) if hasattr(signal, 'SIGTERM') else None
+    signal.signal(signal.SIGINT, _request_stop)
+    if prev_sigterm is not None:
+        signal.signal(signal.SIGTERM, _request_stop)
+
+    capture_thread = threading.Thread(
+        target=ui._capture_live_frames,
+        args=(cap, capture_queue, stop_event),
+        name='v4l2-capture',
+    )
+    capture_thread.start()
+    update_status(
+        f'Streaming camera {camera_index} -> {vcam.device_path} '
+        f'({vcam.width}x{vcam.height} {vcam.pixel_format} @ {cap.actual_fps:.0f}fps). '
+        'Press Ctrl+C to stop.'
+    )
+    try:
+        ui._process_live_frames(
+            capture_queue, None, stop_event, cap.actual_fps, vcam=vcam
+        )
+    finally:
+        stop_event.set()
+        capture_thread.join()
+        vcam.close()
+        cap.release()
+        release_resources()
+        signal.signal(signal.SIGINT, prev_sigint)
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        update_status('Live V4L2 stream stopped.')
+
+
 def destroy(to_quit=True) -> None:
     if modules.globals.target_path:
         clean_temp(modules.globals.target_path)
@@ -399,7 +495,14 @@ def run() -> None:
     #get_face_analyser()
     limit_resources()
     if modules.globals.headless:
-        start()
+        if (
+            modules.globals.live_v4l2_device
+            and not modules.globals.target_path
+            and not modules.globals.output_path
+        ):
+            start_live_v4l2()
+        else:
+            start()
     else:
         window = ui.init(start, destroy, modules.globals.lang)
         window.mainloop()

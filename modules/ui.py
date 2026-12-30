@@ -77,6 +77,8 @@ from modules.utilities import (
     is_video,
 )
 from modules import imread_unicode
+from modules import v4l2_output
+from modules.v4l2_output import V4L2VirtualCamera
 from modules.video_capture import CameraIndex, VideoCapturer, get_windows_cameras
 
 import json
@@ -146,10 +148,13 @@ QPushButton:pressed { background-color: #364a82; }
 QPushButton#primary { background-color: #4caf50; color: #101b11; font-weight: bold; }
 QPushButton#primary:hover { background-color: #66c66a; }
 QPushButton#primary:pressed { background-color: #409a44; }
+QPushButton#danger { background-color: #d9534f; color: #ffffff; font-weight: bold; }
+QPushButton#danger:hover { background-color: #e46c68; }
+QPushButton#danger:pressed { background-color: #c2423e; }
 QPushButton#exit { background: transparent; border: none; color: #b7bdd6; padding: 0 6px; }
 QPushButton#exit:hover { color: #ffaaa5; background: #392735; }
 QPushButton#icon { font-size: 17px; padding: 0; }
-QPushButton:disabled, QPushButton#primary:disabled, QComboBox:disabled {
+QPushButton:disabled, QPushButton#primary:disabled, QPushButton#danger:disabled, QComboBox:disabled {
     color: #a5aac0;
     background: #2e2e42;
 }
@@ -194,6 +199,7 @@ _APP: Optional[QApplication] = None
 _MAIN: Optional["MainWindow"] = None
 _PREVIEW: Optional["PreviewWindow"] = None
 _WEBCAM_PREVIEW: Optional["WebcamPreviewWindow"] = None
+_VIRTUAL_CAM_SESSION: Optional["VirtualCameraSession"] = None
 # How long to wait quietly for a live-preview worker to notice the stop flag
 # before saying so. Shutdown then keeps waiting: it has to finish.
 WORKER_SHUTDOWN_GRACE_MS = 30000
@@ -312,6 +318,8 @@ def save_switch_states():
         "forehead_height": modules.globals.forehead_height,
         "capture_resolution": list(modules.globals.capture_resolution),
         "det_size": modules.globals.det_size,
+        "live_v4l2_device": modules.globals.live_v4l2_device,
+        "live_show_preview": modules.globals.live_show_preview,
     }
     try:
         with open("switch_states.json", "w") as f:
@@ -358,6 +366,13 @@ def load_switch_states():
                 pass
         if state.get("det_size") in (160, 320, 640):
             modules.globals.det_size = int(state["det_size"])
+        # Preserve CLI overrides if already set before UI initialization.
+        if modules.globals.live_v4l2_device is None:
+            saved_v4l2 = state.get("live_v4l2_device")
+            if isinstance(saved_v4l2, str) and saved_v4l2:
+                modules.globals.live_v4l2_device = saved_v4l2
+        if not modules.globals.live_show_preview:
+            modules.globals.live_show_preview = bool(state.get("live_show_preview", False))
     except FileNotFoundError:
         pass
     except (OSError, json.JSONDecodeError):
@@ -420,16 +435,38 @@ def get_available_cameras() -> Tuple[List[CameraIndex], List[str]]:
     if platform.system() == "Darwin":
         return [0, 1], ["Camera 0", "Camera 1"]
 
-    # Linux probe
+    # Linux: prefer V4L2 VIDIOC_QUERYCAP enumeration so we get real card names,
+    # support arbitrary /dev/videoN indices (e.g. /dev/video10), skip metadata
+    # nodes, and exclude idle v4l2loopback output devices.
+    if v4l2_output.is_supported():
+        v4l2_cams = v4l2_output.list_capture_devices()
+        if v4l2_cams:
+            return (
+                [dev.index for dev in v4l2_cams],
+                [dev.display_name for dev in v4l2_cams],
+            )
+        return [], ["No cameras found"]
+
+    # Fallback probe
     indices: List[CameraIndex] = []
     names: List[str] = []
     for i in range(10):
-        cap = cv2.VideoCapture(f"/dev/video{i}")
+        device_path = f"/dev/video{i}"
+        if not os.path.exists(device_path):
+            continue
+        cap = cv2.VideoCapture(device_path, cv2.CAP_V4L2)
         if cap.isOpened():
             indices.append(i)
             names.append(f"Camera {i}")
             cap.release()
     return (indices, names) if names else ([], ["No cameras found"])
+
+
+def get_available_virtual_cameras() -> List[v4l2_output.V4L2DeviceInfo]:
+    """List Linux V4L2 virtual camera output devices (e.g. v4l2loopback)."""
+    if not v4l2_output.is_supported():
+        return []
+    return v4l2_output.list_virtual_camera_devices()
 
 
 # ─── main window ─────────────────────────────────────────────────────────
@@ -776,7 +813,6 @@ class MainWindow(QMainWindow):
         self.btn_live.setObjectName("primary")
         self.btn_live.setToolTip(_("Start real-time face swap using webcam"))
         self.btn_live.clicked.connect(self._on_live)
-        self._refresh_cameras()
 
         grid.addWidget(QLabel(_("Resolution:")), 1, 0)
         self.cb_resolution = _ComboBox()
@@ -826,6 +862,25 @@ class MainWindow(QMainWindow):
         ))
         grid.addWidget(self.cb_det_size, 1, 3, 1, 2)
 
+        next_row = 2
+        self.cb_live_output: Optional[_ComboBox] = None
+        self.sw_live_preview: Optional[_Switch] = None
+        if v4l2_output.is_supported():
+            grid.addWidget(QLabel(_("Output:")), next_row, 0)
+            self.cb_live_output = _ComboBox()
+            self.cb_live_output.setSizePolicy(
+                QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+            )
+            self.cb_live_output.setToolTip(_(
+                "Choose where Live frames go: Preview Window or a Linux V4L2 "
+                "virtual camera (e.g. v4l2loopback) without opening a window.\n\n"
+                "To create a virtual camera if none appear:\n"
+                "sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"Deep-Live-Cam\""
+            ))
+            self.cb_live_output.currentIndexChanged.connect(self._on_live_output_change)
+            grid.addWidget(self.cb_live_output, next_row, 1, 1, 4)
+            next_row += 1
+
         self.sw_async_swap = self._switch(
             "live_async_swap", "Async swap",
             "Run the swap model in the background so the live preview stays "
@@ -839,11 +894,67 @@ class MainWindow(QMainWindow):
         toggles = QHBoxLayout()
         toggles.addWidget(self.sw_show_fps, 1)
         toggles.addWidget(self.sw_async_swap, 1)
-        grid.addLayout(toggles, 2, 0, 1, 5)
-        grid.addWidget(self.btn_live, 3, 0, 1, 5)
+        if v4l2_output.is_supported():
+            self.sw_live_preview = self._switch(
+                "live_show_preview",
+                "Preview window",
+                "Also show a local preview window while streaming to the V4L2 virtual camera",
+            )
+            toggles.addWidget(self.sw_live_preview, 1)
+        grid.addLayout(toggles, next_row, 0, 1, 5)
+        grid.addWidget(self.btn_live, next_row + 1, 0, 1, 5)
         grid.setColumnStretch(1, 2)
         grid.setColumnStretch(3, 1)
+        self._refresh_cameras()
         return card
+
+    def _selected_v4l2_device(self) -> Optional[str]:
+        if self.cb_live_output is None:
+            return None
+        data = self.cb_live_output.currentData()
+        return data if isinstance(data, str) and data else None
+
+    def _refresh_virtual_cameras(self) -> None:
+        if self.cb_live_output is None:
+            return
+        # Prefer the current combobox selection on manual refresh, or the
+        # persisted/CLI setting on initial population.
+        desired = (
+            self._selected_v4l2_device()
+            if self.cb_live_output.count() > 0
+            else modules.globals.live_v4l2_device
+        )
+        v4l2_devices = get_available_virtual_cameras()
+        self.cb_live_output.blockSignals(True)
+        try:
+            self.cb_live_output.clear()
+            self.cb_live_output.addItem(_("Preview Window"), None)
+            selected_idx = 0
+            for dev in v4l2_devices:
+                self.cb_live_output.addItem(
+                    f"Virtual Cam: {dev.display_name}", dev.path
+                )
+                if desired == dev.path:
+                    selected_idx = self.cb_live_output.count() - 1
+            self.cb_live_output.setCurrentIndex(selected_idx)
+        finally:
+            self.cb_live_output.blockSignals(False)
+
+        if self.sw_live_preview is not None:
+            self.sw_live_preview.setEnabled(
+                self._selected_v4l2_device() is not None and not _is_live_running()
+            )
+
+    def _on_live_output_change(self, _idx: int) -> None:
+        device = self._selected_v4l2_device()
+        modules.globals.live_v4l2_device = device
+        if self.sw_live_preview is not None:
+            self.sw_live_preview.setEnabled(device is not None and not _is_live_running())
+        save_switch_states()
+        if device:
+            update_status(_("Live output set to Virtual Camera:") + f" {device}")
+        else:
+            update_status(_("Live output set to Preview Window"))
 
     def _refresh_cameras(self) -> None:
         previous = self.cb_camera.currentText()
@@ -851,8 +962,33 @@ class MainWindow(QMainWindow):
         self.cb_camera.clear()
         self.cb_camera.addItems(names if self._camera_indices else [_("No cameras found")])
         self.cb_camera.setCurrentText(previous)
-        self.cb_camera.setEnabled(bool(self._camera_indices))
-        self.btn_live.setEnabled(bool(self._camera_indices))
+        live_running = _is_live_running()
+        self.cb_camera.setEnabled(bool(self._camera_indices) and not live_running)
+        self.btn_live.setEnabled(bool(self._camera_indices) or live_running)
+        self._refresh_virtual_cameras()
+
+    def _set_live_active(self, active: bool) -> None:
+        self.btn_live.setText(_("Stop Live") if active else _("Live"))
+        self.btn_live.setObjectName("danger" if active else "primary")
+        self.btn_live.setToolTip(
+            _("Stop real-time face swap")
+            if active
+            else _("Start real-time face swap using webcam")
+        )
+        style = self.btn_live.style()
+        if style is not None:
+            style.unpolish(self.btn_live)
+            style.polish(self.btn_live)
+        self.btn_live.setEnabled(True if active else bool(self._camera_indices))
+        self.cb_camera.setEnabled(not active and bool(self._camera_indices))
+        self.btn_refresh.setEnabled(not active)
+        self.cb_resolution.setEnabled(not active)
+        if self.cb_live_output is not None:
+            self.cb_live_output.setEnabled(not active)
+        if self.sw_live_preview is not None:
+            self.sw_live_preview.setEnabled(
+                not active and self._selected_v4l2_device() is not None
+            )
 
     def _on_resolution_change(self, idx: int) -> None:
         if 0 <= idx < len(self._resolution_options):
@@ -1088,6 +1224,10 @@ class MainWindow(QMainWindow):
             _PREVIEW.show()
 
     def _on_live(self) -> None:
+        if _is_live_running():
+            _stop_live_session(main_window=self)
+            update_status("Live stopped")
+            return
         idx = self.cb_camera.currentIndex()
         if idx < 0 or idx >= len(self._camera_indices):
             update_status("No camera available")
@@ -1105,12 +1245,15 @@ class MainWindow(QMainWindow):
             from modules.processors.frame.face_swapper import get_face_swapper
             get_face_analyser()
             get_face_swapper()
-            _open_webcam_preview(camera_index)
+            _start_live_session(camera_index, main_window=self)
         else:
             modules.globals.source_target_map = []
             _open_live_mapper_dialog(camera_index, modules.globals.source_target_map)
 
     def closeEvent(self, event):
+        # Always stop any active preview window or V4L2 virtual-camera session
+        # before tearing down the app.
+        _close_live_windows()
         # Treat OS-level close as Destroy click
         self._destroy_cb()
         event.accept()
@@ -1119,9 +1262,9 @@ class MainWindow(QMainWindow):
 def _update_tumbler(var: str, value: bool) -> None:
     modules.globals.fp_ui[var] = value
     save_switch_states()
-    # If we're currently in a live preview, refresh frame processors so
+    # If we're currently in a live session, refresh frame processors so
     # toggling enhancers takes effect immediately.
-    if _WEBCAM_PREVIEW is not None and _WEBCAM_PREVIEW.isVisible():
+    if _is_live_running():
         get_frame_processors_modules(modules.globals.frame_processors)
 
 
@@ -1198,7 +1341,246 @@ class PreviewWindow(QWidget):
         update_status("Processing succeed!")
 
 
-# ─── webcam preview window ───────────────────────────────────────────────
+# ─── webcam preview & V4L2 virtual camera pipeline ──────────────────────
+
+
+def _capture_live_frames(
+    cap, capture_queue: queue.Queue, stop_event: threading.Event
+) -> None:
+    """Read frames from cap into capture_queue (dropping oldest on overflow)."""
+    while not stop_event.is_set():
+        ret, frame = cap.read()
+        if not ret:
+            stop_event.set()
+            break
+        try:
+            capture_queue.put_nowait(frame)
+        except queue.Full:
+            try:
+                capture_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                capture_queue.put_nowait(frame)
+            except queue.Full:
+                pass
+
+
+def _process_live_frames(
+    capture_queue: queue.Queue,
+    processed_queue: Optional[queue.Queue],
+    stop_event: threading.Event,
+    camera_fps: float,
+    vcam: Optional[V4L2VirtualCamera] = None,
+) -> None:
+    """Pull raw frames, run detect/swap/enhance, emit to vcam and/or preview queue."""
+    frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
+    async_swapper = None
+    face_lost_at = None
+    source_image = None
+    last_source_path = None
+    reported_source_error = None
+    prev_time = time.time()
+    fps_update_interval = 0.5
+    frame_count = 0
+    fps = 0.0
+    det_count = 0
+    cached_target_face = None
+    cached_many_faces = None
+    det_interval = max(1, round(camera_fps * 0.08))
+    tracker = LiveFaceTracker()
+    mirrored = modules.globals.live_mirror
+
+    while not stop_event.is_set():
+        try:
+            frame = capture_queue.get(timeout=0.05)
+        except queue.Empty:
+            continue
+
+        temp_frame = frame
+        if mirrored != modules.globals.live_mirror:
+            mirrored = modules.globals.live_mirror
+            tracker.reset()
+            cached_many_faces = None
+            if async_swapper is not None:
+                async_swapper.clear()
+        if mirrored:
+            temp_frame = gpu_flip(temp_frame, 1)
+
+        if not modules.globals.map_faces:
+            source_path = modules.globals.source_path
+            if not source_path:
+                # Clearing the selection also invalidates cached and
+                # in-flight swaps before processing another frame.
+                source_image = None
+                last_source_path = None
+                reported_source_error = None
+                if async_swapper is not None:
+                    async_swapper.clear()
+            elif source_path != last_source_path:
+                source_frame = imread_unicode(source_path)
+                if source_frame is None:
+                    # Clear the cached path along with the image. It keeps
+                    # a source that is only transiently unreadable (still
+                    # being written, on a volume that just went away) from
+                    # being given up on, and it keeps a bad pick from
+                    # sticking: with the path cached, A -> unreadable B -> A
+                    # never reloaded A, so swapping stayed off. Retrying
+                    # every frame is cheap; the message is reported once per
+                    # path so it cannot flood the status line.
+                    source_image = None
+                    last_source_path = None
+                    if reported_source_error != source_path:
+                        reported_source_error = source_path
+                        update_status(
+                            f"Could not read source image: {source_path}"
+                        )
+                else:
+                    last_source_path = source_path
+                    reported_source_error = None
+                    source_image = get_one_face(source_frame)
+                    if source_image is None:
+                        update_status(
+                            f"No face detected in source image: {source_path}"
+                        )
+
+            det_count += 1
+            refresh = det_count % det_interval == 0
+            if modules.globals.many_faces:
+                tracker.reset()
+                cached_target_face = None
+                if refresh:
+                    cached_many_faces = detect_many_faces_fast(temp_frame)
+            else:
+                cached_many_faces = None
+                cached_target_face = tracker.update(temp_frame, detect_one_face_fast, refresh)
+
+            cached_faces = None
+            if cached_many_faces:
+                cached_faces = cached_many_faces
+            elif cached_target_face is not None:
+                cached_faces = [cached_target_face]
+
+            # Fast detection skips landmarks. Attach them once per detection
+            # cycle while either mask needs them.
+            if cached_faces and masking_needs_landmarks():
+                ensure_landmarks(temp_frame, cached_faces)
+
+            for fp in frame_processors:
+                if fp.NAME == "DLC.FACE-ENHANCER":
+                    if modules.globals.fp_ui["face_enhancer"]:
+                        temp_frame = fp.process_frame(
+                            None, temp_frame, detected_faces=cached_faces
+                        )
+                elif fp.NAME == "DLC.FACE-ENHANCER-GPEN256":
+                    if modules.globals.fp_ui.get("face_enhancer_gpen256", False):
+                        temp_frame = fp.process_frame(
+                            None, temp_frame, detected_faces=cached_faces
+                        )
+                elif fp.NAME == "DLC.FACE-ENHANCER-GPEN512":
+                    if modules.globals.fp_ui.get("face_enhancer_gpen512", False):
+                        temp_frame = fp.process_frame(
+                            None, temp_frame, detected_faces=cached_faces
+                        )
+                elif fp.NAME == "DLC.FACE-SWAPPER":
+                    swapped_bboxes = []
+                    if modules.globals.many_faces and cached_many_faces:
+                        result = temp_frame.copy()
+                        for t_face in cached_many_faces:
+                            result = fp.swap_face(source_image, t_face, result)
+                            if hasattr(t_face, "bbox") and t_face.bbox is not None:
+                                swapped_bboxes.append(t_face.bbox.astype(int))
+                        temp_frame = result
+                    elif cached_target_face is not None:
+                        if modules.globals.live_async_swap:
+                            if async_swapper is None:
+                                async_swapper = fp.AsyncLiveSwapper()
+                            temp_frame = async_swapper.swap(
+                                source_image, cached_target_face, temp_frame
+                            )
+                        else:
+                            temp_frame = fp.swap_face(
+                                source_image, cached_target_face, temp_frame
+                            )
+                        if (
+                            hasattr(cached_target_face, "bbox")
+                            and cached_target_face.bbox is not None
+                        ):
+                            swapped_bboxes.append(cached_target_face.bbox.astype(int))
+                    temp_frame = fp.apply_post_processing(temp_frame, swapped_bboxes)
+                else:
+                    temp_frame = fp.process_frame(source_image, temp_frame)
+
+            # Once the face has been gone for a while, or async swap is
+            # switched off, the last async result is stale.
+            if cached_target_face is not None:
+                face_lost_at = None
+            elif face_lost_at is None:
+                face_lost_at = time.monotonic()
+            if async_swapper is not None and (
+                not modules.globals.live_async_swap
+                or (
+                    face_lost_at is not None
+                    and time.monotonic() - face_lost_at > ASYNC_SWAP_FACE_LOSS_GRACE_S
+                )
+            ):
+                async_swapper.clear()
+        else:
+            modules.globals.target_path = None
+            # Single-face state goes stale while map-faces runs: resume
+            # from a fresh detection and a fresh async result.
+            tracker.reset()
+            cached_target_face = None
+            cached_many_faces = None
+            if async_swapper is not None:
+                async_swapper.clear()
+            for fp in frame_processors:
+                if fp.NAME == "DLC.FACE-ENHANCER":
+                    if modules.globals.fp_ui["face_enhancer"]:
+                        temp_frame = fp.process_frame_v2(temp_frame)
+                elif fp.NAME in ("DLC.FACE-ENHANCER-GPEN256", "DLC.FACE-ENHANCER-GPEN512"):
+                    fp_key = fp.NAME.split(".")[-1].lower().replace("-", "_")
+                    if modules.globals.fp_ui.get(fp_key, False):
+                        temp_frame = fp.process_frame_v2(temp_frame)
+                else:
+                    temp_frame = fp.process_frame_v2(temp_frame)
+
+        current_time = time.time()
+        frame_count += 1
+        if current_time - prev_time >= fps_update_interval:
+            fps = frame_count / (current_time - prev_time)
+            frame_count = 0
+            prev_time = current_time
+
+        if modules.globals.show_fps:
+            cv2.putText(
+                temp_frame, f"FPS: {fps:.1f}", (10, 30),
+                cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2,
+            )
+
+        if vcam is not None:
+            try:
+                vcam.write(temp_frame)
+            except (OSError, RuntimeError) as exc:
+                update_status(f"Virtual camera write failed: {exc}")
+                stop_event.set()
+                break
+
+        if processed_queue is not None:
+            try:
+                processed_queue.put_nowait(temp_frame)
+            except queue.Full:
+                try:
+                    processed_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    processed_queue.put_nowait(temp_frame)
+                except queue.Full:
+                    pass
+
+    if async_swapper is not None:
+        async_swapper.close()
 
 
 class _CaptureWorker(QThread):
@@ -1211,236 +1593,187 @@ class _CaptureWorker(QThread):
         self._stop = stop_event
 
     def run(self) -> None:
-        while not self._stop.is_set():
-            ret, frame = self._cap.read()
-            if not ret:
-                self._stop.set()
-                break
-            try:
-                self._queue.put_nowait(frame)
-            except queue.Full:
-                try:
-                    self._queue.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    self._queue.put_nowait(frame)
-                except queue.Full:
-                    pass
+        _capture_live_frames(self._cap, self._queue, self._stop)
 
 
 class _ProcessingWorker(QThread):
-    """Pulls raw frames, runs detect/swap/enhance, pushes processed frames."""
+    """Pulls raw frames, runs detect/swap/enhance, emits to vcam and/or preview queue."""
 
-    def __init__(self, capture_queue, processed_queue, stop_event, camera_fps: float):
+    def __init__(
+        self,
+        capture_queue,
+        processed_queue,
+        stop_event,
+        camera_fps: float,
+        vcam: Optional[V4L2VirtualCamera] = None,
+    ):
         super().__init__()
         self._cq = capture_queue
         self._pq = processed_queue
         self._stop = stop_event
         self._fps = camera_fps
+        self._vcam = vcam
 
     def run(self) -> None:
-        frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
-        async_swapper = None
-        face_lost_at = None
-        source_image = None
-        last_source_path = None
-        reported_source_error = None
-        prev_time = time.time()
-        fps_update_interval = 0.5
-        frame_count = 0
-        fps = 0.0
-        det_count = 0
-        cached_target_face = None
-        cached_many_faces = None
-        det_interval = max(1, round(self._fps * 0.08))
-        tracker = LiveFaceTracker()
-        mirrored = modules.globals.live_mirror
+        _process_live_frames(self._cq, self._pq, self._stop, self._fps, vcam=self._vcam)
 
-        while not self._stop.is_set():
+
+def _stop_workers(
+    stop_event: Optional[threading.Event],
+    workers: Tuple[Tuple[str, Optional[QThread]], ...],
+    log_prefix: str = "webcam",
+) -> None:
+    if stop_event is not None:
+        stop_event.set()
+    # Shutdown has to actually complete. Qt aborts the process when a running
+    # QThread is destroyed, and holding a straggler in a module global only
+    # moves that abort to interpreter exit. Both loops re-check the stop flag
+    # between bounded operations (a camera read, a 50ms queue get, one
+    # inference), so waiting terminates; a first-time model load is simply
+    # slow, which is what the grace period absorbs quietly.
+    for name, worker in workers:
+        if worker is None:
+            continue
+        if not worker.wait(WORKER_SHUTDOWN_GRACE_MS):
+            print(
+                f"[{log_prefix}] still waiting for {name} to stop...",
+                flush=True,
+            )
+            worker.wait()
+
+
+def _open_capture_and_vcam(
+    camera_index: CameraIndex, v4l2_device: Optional[str] = None
+) -> Tuple[Optional[VideoCapturer], Optional[V4L2VirtualCamera]]:
+    if v4l2_device and isinstance(camera_index, int) and v4l2_device == f"/dev/video{camera_index}":
+        update_status(
+            f"Input camera and V4L2 output cannot be the same device ({v4l2_device})"
+        )
+        return None, None
+
+    cap = VideoCapturer(camera_index)
+    req_w, req_h = modules.globals.capture_resolution
+    if not cap.start(req_w, req_h, 60):
+        update_status("Failed to start camera")
+        return None, None
+
+    vcam: Optional[V4L2VirtualCamera] = None
+    if v4l2_device:
+        try:
+            vcam = V4L2VirtualCamera(
+                v4l2_device,
+                cap.actual_width,
+                cap.actual_height,
+                cap.actual_fps,
+            )
+            vcam.open()
+        except (OSError, RuntimeError) as exc:
+            cap.release()
+            update_status(str(exc))
+            return None, None
+
+    return cap, vcam
+
+
+class VirtualCameraSession(QObject):
+    """Windowless live capture -> swap -> V4L2 virtual camera session."""
+
+    stopped = Signal()
+
+    def __init__(self, camera_index: CameraIndex, v4l2_device: str):
+        super().__init__()
+        self.started = False
+        self._stopped = False
+        self._cap: Optional[VideoCapturer] = None
+        self._vcam: Optional[V4L2VirtualCamera] = None
+        self._capture_worker: Optional[_CaptureWorker] = None
+        self._processing_worker: Optional[_ProcessingWorker] = None
+        self._stop_event: Optional[threading.Event] = None
+
+        cap, vcam = _open_capture_and_vcam(camera_index, v4l2_device)
+        if cap is None or vcam is None:
+            return
+
+        self._cap = cap
+        self._vcam = vcam
+        camera_fps = cap.actual_fps
+        print(
+            f"[v4l2] Camera {cap.actual_width}x{cap.actual_height}@{camera_fps:.0f}fps "
+            f"-> {vcam.device_path} ({vcam.width}x{vcam.height} {vcam.pixel_format})",
+            flush=True,
+        )
+
+        self._capture_queue: queue.Queue = queue.Queue(maxsize=2)
+        self._stop_event = threading.Event()
+        self._capture_worker = _CaptureWorker(
+            self._cap, self._capture_queue, self._stop_event
+        )
+        self._processing_worker = _ProcessingWorker(
+            self._capture_queue, None, self._stop_event, camera_fps, vcam=self._vcam
+        )
+        self._capture_worker.finished.connect(self._on_worker_finished)
+        self._processing_worker.finished.connect(self._on_worker_finished)
+        self._capture_worker.start()
+        self._processing_worker.start()
+
+        self.started = True
+        modules.globals.webcam_preview_running = True
+        label = f"{vcam.card_name} ({vcam.device_path})" if vcam.card_name else vcam.device_path
+        update_status(
+            f"Streaming to {label} ({vcam.width}x{vcam.height} @ {camera_fps:.0f}fps)"
+        )
+
+    def _on_worker_finished(self) -> None:
+        if not self._stopped:
+            self.stop()
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        _stop_workers(
+            self._stop_event,
+            (
+                ("capture_worker", self._capture_worker),
+                ("processing_worker", self._processing_worker),
+            ),
+            log_prefix="v4l2",
+        )
+        # Only after both workers have finished:
+        if self._vcam is not None:
             try:
-                frame = self._cq.get(timeout=0.05)
-            except queue.Empty:
-                continue
-
-            temp_frame = frame
-            if mirrored != modules.globals.live_mirror:
-                mirrored = modules.globals.live_mirror
-                tracker.reset()
-                cached_many_faces = None
-                if async_swapper is not None:
-                    async_swapper.clear()
-            if mirrored:
-                temp_frame = gpu_flip(temp_frame, 1)
-
-            if not modules.globals.map_faces:
-                source_path = modules.globals.source_path
-                if not source_path:
-                    # Clearing the selection also invalidates cached and
-                    # in-flight swaps before processing another frame.
-                    source_image = None
-                    last_source_path = None
-                    reported_source_error = None
-                    if async_swapper is not None:
-                        async_swapper.clear()
-                elif source_path != last_source_path:
-                    source_frame = imread_unicode(source_path)
-                    if source_frame is None:
-                        # Clear the cached path along with the image. It keeps
-                        # a source that is only transiently unreadable (still
-                        # being written, on a volume that just went away) from
-                        # being given up on, and it keeps a bad pick from
-                        # sticking: with the path cached, A -> unreadable B -> A
-                        # never reloaded A, so swapping stayed off. Retrying
-                        # every frame is cheap; the message is reported once per
-                        # path so it cannot flood the status line.
-                        source_image = None
-                        last_source_path = None
-                        if reported_source_error != source_path:
-                            reported_source_error = source_path
-                            update_status(
-                                f"Could not read source image: {source_path}"
-                            )
-                    else:
-                        last_source_path = source_path
-                        reported_source_error = None
-                        source_image = get_one_face(source_frame)
-
-                det_count += 1
-                refresh = det_count % det_interval == 0
-                if modules.globals.many_faces:
-                    tracker.reset()
-                    cached_target_face = None
-                    if refresh:
-                        cached_many_faces = detect_many_faces_fast(temp_frame)
-                else:
-                    cached_many_faces = None
-                    cached_target_face = tracker.update(temp_frame, detect_one_face_fast, refresh)
-
-                cached_faces = None
-                if cached_many_faces:
-                    cached_faces = cached_many_faces
-                elif cached_target_face is not None:
-                    cached_faces = [cached_target_face]
-
-                # Fast detection skips landmarks. Attach them once per detection
-                # cycle while either mask needs them.
-                if cached_faces and masking_needs_landmarks():
-                    ensure_landmarks(temp_frame, cached_faces)
-
-                for fp in frame_processors:
-                    if fp.NAME == "DLC.FACE-ENHANCER":
-                        if modules.globals.fp_ui["face_enhancer"]:
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
-                    elif fp.NAME == "DLC.FACE-ENHANCER-GPEN256":
-                        if modules.globals.fp_ui.get("face_enhancer_gpen256", False):
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
-                    elif fp.NAME == "DLC.FACE-ENHANCER-GPEN512":
-                        if modules.globals.fp_ui.get("face_enhancer_gpen512", False):
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
-                    elif fp.NAME == "DLC.FACE-SWAPPER":
-                        swapped_bboxes = []
-                        if modules.globals.many_faces and cached_many_faces:
-                            result = temp_frame.copy()
-                            for t_face in cached_many_faces:
-                                result = fp.swap_face(source_image, t_face, result)
-                                if hasattr(t_face, "bbox") and t_face.bbox is not None:
-                                    swapped_bboxes.append(t_face.bbox.astype(int))
-                            temp_frame = result
-                        elif cached_target_face is not None:
-                            if modules.globals.live_async_swap:
-                                if async_swapper is None:
-                                    async_swapper = fp.AsyncLiveSwapper()
-                                temp_frame = async_swapper.swap(
-                                    source_image, cached_target_face, temp_frame
-                                )
-                            else:
-                                temp_frame = fp.swap_face(
-                                    source_image, cached_target_face, temp_frame
-                                )
-                            if (
-                                hasattr(cached_target_face, "bbox")
-                                and cached_target_face.bbox is not None
-                            ):
-                                swapped_bboxes.append(cached_target_face.bbox.astype(int))
-                        temp_frame = fp.apply_post_processing(temp_frame, swapped_bboxes)
-                    else:
-                        temp_frame = fp.process_frame(source_image, temp_frame)
-
-                # Once the face has been gone for a while, or async swap is
-                # switched off, the last async result is stale.
-                if cached_target_face is not None:
-                    face_lost_at = None
-                elif face_lost_at is None:
-                    face_lost_at = time.monotonic()
-                if async_swapper is not None and (
-                    not modules.globals.live_async_swap
-                    or (
-                        face_lost_at is not None
-                        and time.monotonic() - face_lost_at > ASYNC_SWAP_FACE_LOSS_GRACE_S
-                    )
-                ):
-                    async_swapper.clear()
-            else:
-                modules.globals.target_path = None
-                # Single-face state goes stale while map-faces runs: resume
-                # from a fresh detection and a fresh async result.
-                tracker.reset()
-                cached_target_face = None
-                cached_many_faces = None
-                if async_swapper is not None:
-                    async_swapper.clear()
-                for fp in frame_processors:
-                    if fp.NAME == "DLC.FACE-ENHANCER":
-                        if modules.globals.fp_ui["face_enhancer"]:
-                            temp_frame = fp.process_frame_v2(temp_frame)
-                    elif fp.NAME in ("DLC.FACE-ENHANCER-GPEN256", "DLC.FACE-ENHANCER-GPEN512"):
-                        fp_key = fp.NAME.split(".")[-1].lower().replace("-", "_")
-                        if modules.globals.fp_ui.get(fp_key, False):
-                            temp_frame = fp.process_frame_v2(temp_frame)
-                    else:
-                        temp_frame = fp.process_frame_v2(temp_frame)
-
-            current_time = time.time()
-            frame_count += 1
-            if current_time - prev_time >= fps_update_interval:
-                fps = frame_count / (current_time - prev_time)
-                frame_count = 0
-                prev_time = current_time
-
-            if modules.globals.show_fps:
-                cv2.putText(
-                    temp_frame, f"FPS: {fps:.1f}", (10, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2,
-                )
-
+                self._vcam.close()
+            except Exception:
+                pass
+            self._vcam = None
+        if self._cap is not None:
             try:
-                self._pq.put_nowait(temp_frame)
-            except queue.Full:
-                try:
-                    self._pq.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    self._pq.put_nowait(temp_frame)
-                except queue.Full:
-                    pass
-
-        if async_swapper is not None:
-            async_swapper.close()
+                self._cap.release()
+            except Exception:
+                pass
+            self._cap = None
+        modules.globals.webcam_preview_running = False
+        global _VIRTUAL_CAM_SESSION
+        if _VIRTUAL_CAM_SESSION is self:
+            _VIRTUAL_CAM_SESSION = None
+        self.stopped.emit()
 
 
 class WebcamPreviewWindow(QWidget):
-    def __init__(self, camera_index: CameraIndex):
+    def __init__(
+        self,
+        camera_index: CameraIndex,
+        v4l2_device: Optional[str] = None,
+        on_closed: Optional[Callable[[], None]] = None,
+    ):
         super().__init__()
+        self._on_closed = on_closed
+        self._started = False
+        self._vcam: Optional[V4L2VirtualCamera] = None
         self.setObjectName("preview")
-        self.setWindowTitle("Live Preview")
+        self.setWindowTitle(
+            f"Live Preview + {v4l2_device}" if v4l2_device else "Live Preview"
+        )
         self.resize(PREVIEW_DEFAULT_WIDTH, PREVIEW_DEFAULT_HEIGHT)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -1449,12 +1782,12 @@ class WebcamPreviewWindow(QWidget):
         self._image_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         layout.addWidget(self._image_label, 1)
 
-        self._cap = VideoCapturer(camera_index)
-        req_w, req_h = modules.globals.capture_resolution
-        if not self._cap.start(req_w, req_h, 60):
-            update_status("Failed to start camera")
+        cap, vcam = _open_capture_and_vcam(camera_index, v4l2_device)
+        if cap is None:
             QTimer.singleShot(0, self.close)
             return
+        self._cap = cap
+        self._vcam = vcam
 
         camera_fps = self._cap.actual_fps
         print(
@@ -1470,10 +1803,26 @@ class WebcamPreviewWindow(QWidget):
             self._cap, self._capture_queue, self._stop_event
         )
         self._processing_worker = _ProcessingWorker(
-            self._capture_queue, self._processed_queue, self._stop_event, camera_fps
+            self._capture_queue,
+            self._processed_queue,
+            self._stop_event,
+            camera_fps,
+            vcam=self._vcam,
         )
         self._capture_worker.start()
         self._processing_worker.start()
+        self._started = True
+        modules.globals.webcam_preview_running = True
+
+        if self._vcam is not None:
+            label = (
+                f"{self._vcam.card_name} ({self._vcam.device_path})"
+                if self._vcam.card_name
+                else self._vcam.device_path
+            )
+            update_status(
+                f"Streaming to {label} ({self._vcam.width}x{self._vcam.height} @ {camera_fps:.0f}fps)"
+            )
 
         # Poll at ~2x camera fps so we never block but also don't burn CPU.
         poll_ms = max(1, min(16, int(500 / max(camera_fps, 1))))
@@ -1495,51 +1844,108 @@ class WebcamPreviewWindow(QWidget):
     def closeEvent(self, event) -> None:
         # __init__ can bail out before these exist (e.g. the camera fails to open),
         # and closeEvent still runs.
-        stop_event = getattr(self, "_stop_event", None)
-        if stop_event is not None:
-            stop_event.set()
         timer = getattr(self, "_timer", None)
         if timer is not None:
             try:
                 timer.stop()
             except Exception:
                 pass
-        # Shutdown has to actually complete. Qt aborts the process when a
-        # running QThread is destroyed, and holding a straggler in a module
-        # global only moves that abort to interpreter exit. Both loops re-check
-        # the stop flag between bounded operations (a camera read, a 50ms queue
-        # get, one inference), so waiting terminates; a first-time model load
-        # is simply slow, which is what the grace period absorbs quietly.
-        for name in ("_capture_worker", "_processing_worker"):
-            worker = getattr(self, name, None)
-            if worker is None:
-                continue
-            if not worker.wait(WORKER_SHUTDOWN_GRACE_MS):
-                print(
-                    f"[webcam] still waiting for {name[1:]} to stop...",
-                    flush=True,
-                )
-                worker.wait()
-        # Only now: releasing the capture while the capture thread could still
-        # be inside cap.read() is not safe.
+        _stop_workers(
+            getattr(self, "_stop_event", None),
+            (
+                ("capture_worker", getattr(self, "_capture_worker", None)),
+                ("processing_worker", getattr(self, "_processing_worker", None)),
+            ),
+            log_prefix="webcam",
+        )
+        # Only now: closing vcam / releasing capture while workers could still
+        # be inside vcam.write() / cap.read() is not safe.
+        vcam = getattr(self, "_vcam", None)
+        if vcam is not None:
+            try:
+                vcam.close()
+            except Exception:
+                pass
+            self._vcam = None
         cap = getattr(self, "_cap", None)
         if cap is not None:
             try:
                 cap.release()
             except Exception:
                 pass
+        modules.globals.webcam_preview_running = False
         global _WEBCAM_PREVIEW
         if _WEBCAM_PREVIEW is self:
             _WEBCAM_PREVIEW = None
+        on_closed = getattr(self, "_on_closed", None)
+        if on_closed is not None:
+            self._on_closed = None
+            try:
+                on_closed()
+            except Exception:
+                pass
         event.accept()
 
 
-def _open_webcam_preview(camera_index: CameraIndex) -> None:
+def _is_live_running() -> bool:
+    return _WEBCAM_PREVIEW is not None or _VIRTUAL_CAM_SESSION is not None
+
+
+def _stop_live_session(main_window: Optional["MainWindow"] = None) -> None:
+    global _WEBCAM_PREVIEW, _VIRTUAL_CAM_SESSION
+    if _WEBCAM_PREVIEW is not None:
+        win = _WEBCAM_PREVIEW
+        win.close()
+    if _VIRTUAL_CAM_SESSION is not None:
+        session = _VIRTUAL_CAM_SESSION
+        session.stop()
+    main = main_window or _MAIN
+    if main is not None:
+        main._set_live_active(False)
+
+
+def _active_v4l2_device(main_window: Optional["MainWindow"] = None) -> Optional[str]:
+    main = main_window or _MAIN
+    if main is not None and main.cb_live_output is not None:
+        return main._selected_v4l2_device()
+    return modules.globals.live_v4l2_device
+
+
+def _start_live_session(
+    camera_index: CameraIndex, main_window: Optional["MainWindow"] = None
+) -> None:
+    global _VIRTUAL_CAM_SESSION
+    main = main_window or _MAIN
+    _stop_live_session(main_window=main)
+    v4l2_device = _active_v4l2_device(main_window=main)
+
+    if v4l2_device and not modules.globals.live_show_preview:
+        session = VirtualCameraSession(camera_index, v4l2_device)
+        if session.started:
+            _VIRTUAL_CAM_SESSION = session
+            if main is not None:
+                session.stopped.connect(lambda: main._set_live_active(False))
+                main._set_live_active(True)
+        return
+
+    _open_webcam_preview(camera_index, v4l2_device=v4l2_device, main_window=main)
+
+
+def _open_webcam_preview(
+    camera_index: CameraIndex,
+    v4l2_device: Optional[str] = None,
+    main_window: Optional["MainWindow"] = None,
+) -> None:
     global _WEBCAM_PREVIEW
     if _WEBCAM_PREVIEW is not None:
         _WEBCAM_PREVIEW.close()
-    _WEBCAM_PREVIEW = WebcamPreviewWindow(camera_index)
-    _WEBCAM_PREVIEW.show()
+    main = main_window or _MAIN
+    on_closed = (lambda: main._set_live_active(False)) if main is not None else None
+    win = WebcamPreviewWindow(camera_index, v4l2_device=v4l2_device, on_closed=on_closed)
+    _WEBCAM_PREVIEW = win
+    if win._started and main is not None:
+        main._set_live_active(True)
+    win.show()
 
 
 # ─── mapper dialogs (image/video + live) ────────────────────────────────
@@ -1746,7 +2152,7 @@ class LiveMapperDialog(QDialog):
             simplify_maps()
             self.set_status("Mappings successfully submitted!")
             self.accept()
-            _open_webcam_preview(self._camera_index)
+            _start_live_session(self._camera_index)
         else:
             self.set_status("At least 1 source with target is required!")
 
@@ -1779,7 +2185,12 @@ def close_mapper_window() -> None:
 
 
 def _close_live_windows() -> None:
-    """Close every window that owns worker threads, so the threads stop."""
+    """Close every window and virtual-camera session that owns worker threads."""
+    if _VIRTUAL_CAM_SESSION is not None:
+        try:
+            _VIRTUAL_CAM_SESSION.stop()
+        except Exception:
+            pass
     for win in (_WEBCAM_PREVIEW, _LIVE_MAPPER):
         if win is None:
             continue

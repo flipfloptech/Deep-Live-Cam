@@ -45,6 +45,9 @@ camera_input_combobox: Any | None = None # Placeholder for UI element if needed
 webcam_preview_running: bool = False
 show_fps: bool = False
 live_async_swap: bool = False    # Run the swap model off the live loop (see AsyncLiveSwapper)
+live_v4l2_device: str | None = None  # Linux V4L2 virtual camera output device (e.g. "/dev/video1")
+live_show_preview: bool = False      # When outputting to V4L2, also open the preview window
+live_camera_index: int | None = None # Optional input camera index for headless live mode
 
 # System Configuration
 max_memory: int | None = None        # Memory limit in GB? (Needs clarification)
